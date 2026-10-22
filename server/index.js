@@ -5,6 +5,7 @@ import { WebSocketServer } from 'ws'
 import YahooFinance from 'yahoo-finance2'
 import { loginUser, registerUser, verifyToken } from './auth.js'
 import { createAnalystSource } from './analystSource.js'
+import { isCloudDatabaseConfigured, pingCloudDatabase } from './cloudDatabase.js'
 import { readCloudProfile, readLegacyUserCloudData, readPortfolio, readUserCloudData, writeCloudProfile, writeLegacyUserCloudData, writePortfolio, writeUserCloudData } from './storage.js'
 
 const yahooFinance = new YahooFinance()
@@ -547,8 +548,16 @@ function enrichPortfolio(holdings, quotes) {
   }
 }
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', provider: 'yahoo' })
+app.get('/api/health', async (_req, res) => {
+  const cloudReady = isCloudDatabaseConfigured()
+  const cloudPing = cloudReady ? await pingCloudDatabase() : null
+  res.json({
+    status: 'ok',
+    provider: 'yahoo',
+    cloud: cloudReady ? 'supabase' : 'arquivo',
+    cloudReachable: cloudPing ? cloudPing.ok : null,
+    cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
+  })
 })
 
 function getBearerToken(req) {

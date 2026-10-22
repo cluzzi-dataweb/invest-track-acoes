@@ -905,3 +905,18 @@ td.decision-cell .badge {
 .agent-radar-table td:nth-last-child(3) {
   text-align: center;
 }
+
+.recovery-notice {
+  margin: 10px 0 14px;
+  border-color: var(--yellow);
+}
+
+.recovery-notice p {
+  margin: 6px 0 10px;
+}
+
+.recovery-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

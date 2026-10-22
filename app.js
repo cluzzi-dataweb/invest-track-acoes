@@ -452,6 +452,9 @@ function getCloudStatusText() {
   const accountText = state.session.user
     ? `conta ${state.session.user.email}`
     : "sem conta conectada";
+  if (state.apiHealth.cloudReachable === false) {
+    return `${accountText} | nuvem indisponivel (seus dados locais seguem salvos)`;
+  }
   const syncText = state.session.lastCloudSyncAt
     ? `${state.session.cloudStatus} em ${fmtDate(state.session.lastCloudSyncAt)}`
     : state.session.cloudStatus;
@@ -734,9 +737,20 @@ async function restoreCloudSession() {
   }
 }
 
-// Returns "loaded" (cloud data applied), "empty" (no usable backup — safe to push
-// local up) or "error" (network/auth failure — must NOT push local over the cloud).
-async function loadLegacyCloudData() {
+function friendlyCloudError(error, fallback = "") {
+  const raw = String(error?.message || error || fallback);
+  if (window.CloudSync && typeof window.CloudSync.describeCloudError === "function") {
+    return window.CloudSync.describeCloudError(raw) || fallback;
+  }
+  return raw;
+}
+
+// Returns "loaded" (cloud data applied), "merged" (cloud + local-only items applied —
+// caller should push it up), "empty" (no usable backup — safe to push local up) or
+// "error" (network/auth failure — must NOT push local over the cloud).
+// options.resolveConflict(localOnly) => "merge" | "cloud" is asked when this browser
+// holds items the cloud snapshot lacks; without it the cloud snapshot wins.
+async function loadLegacyCloudData(options = {}) {
   if (!state.session.user || !state.session.token) {
     state.session.cloudStatus = "local";
     return "error";
@@ -754,6 +768,19 @@ async function loadLegacyCloudData() {
       setLegacyCloudAvailability(true);
       state.session.cloudStatus = "sem backup";
       return "empty";
+    }
+
+    const cloudSync = window.CloudSync;
+    if (typeof options.resolveConflict === "function" && cloudSync &&
+        typeof cloudSync.findLocalOnlyItems === "function" && typeof cloudSync.mergePayloads === "function") {
+      const localPayload = buildLegacyCloudPayload();
+      const localOnly = cloudSync.findLocalOnlyItems(localPayload, cloudData);
+      if (localOnly.total > 0 && options.resolveConflict(localOnly) === "merge") {
+        applyLegacyCloudPayload(cloudSync.mergePayloads(localPayload, cloudData));
+        setLegacyCloudAvailability(true);
+        state.session.cloudStatus = "pendente";
+        return "merged";
+      }
     }
 
     applyLegacyCloudPayload(cloudData);
@@ -800,11 +827,11 @@ async function syncLegacyCloudData(showMessage = false) {
       window.alert("Dados salvos na nuvem com sucesso.");
     }
     return true;
-  } catch {
+  } catch (error) {
     state.session.cloudStatus = "erro";
     updateStatusLine();
     if (showMessage) {
-      window.alert("Falha ao salvar dados na nuvem.");
+      window.alert(`Falha ao salvar dados na nuvem. ${friendlyCloudError(error)}`.trim());
     }
     return false;
   }
@@ -859,6 +886,25 @@ async function importPortfolioBackup(file) {
   } else {
     window.alert("Backup restaurado neste navegador. Entre na sua conta para salvar na nuvem.");
   }
+}
+
+function confirmLocalOnlyMerge(localOnly) {
+  const parts = [];
+  if (localOnly.portfolio.length > 0) {
+    parts.push(`${localOnly.portfolio.length} ativo(s) na carteira: ${localOnly.portfolio.slice(0, 8).join(", ")}${localOnly.portfolio.length > 8 ? "..." : ""}`);
+  }
+  if (localOnly.salesHistory > 0) {
+    parts.push(`${localOnly.salesHistory} venda(s) no historico`);
+  }
+  if (localOnly.watchlist.length > 0) {
+    parts.push(`${localOnly.watchlist.length} item(ns) na watchlist`);
+  }
+
+  return window.confirm(
+    "Este navegador tem dados que NAO estao na sua nuvem:\n\n- " + parts.join("\n- ") +
+    "\n\nOK = juntar com a carteira da nuvem (recomendado)" +
+    "\nCancelar = descartar esses itens e usar so os dados da nuvem"
+  );
 }
 
 function scheduleLegacyCloudSync() {
@@ -2053,7 +2099,10 @@ async function checkApiHealth() {
     const payload = await fetchApiJson("/api/health");
     state.apiHealth.status = payload?.status === "ok" ? "ok" : "error";
     state.apiHealth.message = payload?.status === "ok" ? "" : "resposta invalida";
+    // null = backend does not report it (or no cloud database configured).
+    state.apiHealth.cloudReachable = typeof payload?.cloudReachable === "boolean" ? payload.cloudReachable : null;
   } catch (error) {
+    state.apiHealth.cloudReachable = null;
     state.apiHealth.status = "error";
     state.apiHealth.message = String(error?.message || "falha ao conectar")
       .replace(/\s+/g, " ")
@@ -3238,9 +3287,22 @@ function renderPortfolioPanel(rows) {
     })
     .join("");
 
+  const recoveryNotice = state.portfolio.length === 0 && !state.session.user
+    ? `
+    <div class="card recovery-notice">
+      <strong>Sua carteira esta vazia neste navegador.</strong>
+      <p class="muted-text">Se voce ja tinha ativos cadastrados (por exemplo, antes de limpar o cache), entre na sua conta para recuperar da nuvem ou importe um arquivo de backup. Faca isso antes de cadastrar novos ativos.</p>
+      <div class="recovery-actions">
+        <button type="button" class="primary" data-action="recover-login">Entrar na conta</button>
+        <button type="button" data-action="recover-import">Importar backup</button>
+      </div>
+    </div>`
+    : "";
+
   panel.innerHTML = `
     <h2 class="panel-title">Minha Carteira</h2>
     <p class="muted-text table-guidance">Consenso analistas = contexto de mercado. Sinal final = decisao pratica da sua posicao.</p>
+    ${recoveryNotice}
     ${renderDecisionAgent(rows)}
     <form id="portfolioForm">
       <input type="hidden" name="id" />
@@ -4325,7 +4387,7 @@ function bindEvents() {
           updateStatusLine();
           window.alert("Conta criada e dados locais enviados para a nuvem.");
         } catch (error) {
-          window.alert(error.message || "Falha ao criar conta.");
+          window.alert(friendlyCloudError(error, "Falha ao criar conta."));
         }
       };
     }
@@ -4342,10 +4404,16 @@ function bindEvents() {
 
         try {
           await loginCloudAccount(email, password);
-          const status = await loadLegacyCloudData();
+          let mergedCount = 0;
+          const status = await loadLegacyCloudData({
+            resolveConflict: (localOnly) => {
+              mergedCount = localOnly.total;
+              return confirmLocalOnlyMerge(localOnly) ? "merge" : "cloud";
+            }
+          });
 
-          if (status === "empty") {
-            // No usable cloud backup yet: safe to send the local data up.
+          if (status === "empty" || status === "merged") {
+            // No usable cloud backup yet, or cloud + local-only items merged: send it up.
             await syncLegacyCloudData(false);
           }
 
@@ -4354,6 +4422,8 @@ function bindEvents() {
 
           if (status === "loaded") {
             window.alert("Conta conectada e dados carregados da nuvem.");
+          } else if (status === "merged") {
+            window.alert(`Conta conectada. Juntamos ${mergedCount} item(ns) deste navegador com sua carteira da nuvem.`);
           } else if (status === "empty") {
             window.alert("Conta conectada. Seu backup em nuvem foi iniciado.");
           } else {
@@ -4377,13 +4447,13 @@ function bindEvents() {
                 window.alert("Conta criada e conectada com sucesso.");
                 return;
               } catch (registerError) {
-                window.alert(registerError?.message || "Falha ao criar conta apos tentativa de login.");
+                window.alert(friendlyCloudError(registerError, "Falha ao criar conta apos tentativa de login."));
                 return;
               }
             }
           }
 
-          window.alert(message || "Falha ao entrar.");
+          window.alert(friendlyCloudError(message, "Falha ao entrar."));
         }
       };
     }
@@ -4436,6 +4506,19 @@ function bindEvents() {
           state.settings.radarMinScore = nextScore;
           saveSettings();
           render();
+          return;
+        }
+
+        if (action === "recover-login" || action === "recover-import") {
+          state.activeTab = "settings";
+          renderActiveTab();
+          if (action === "recover-import") {
+            document.getElementById("inputImportBackup")?.click();
+          } else {
+            const emailInput = document.querySelector('#cloudAuthForm input[name="cloudEmail"]');
+            emailInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+            emailInput?.focus();
+          }
           return;
         }
 
