@@ -1,6 +1,6 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, isCloudDatabaseConfigured, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
 import { createAnalystSource } from '../server/analystSource.js'
 
 const yahooFinance = new YahooFinance()
@@ -43,6 +43,8 @@ const top10Cache = new Map()
 const cloudProfileCache = new Map()
 const authUsers = new Map()
 const cloudByUserCache = new Map()
+const CLOUD_PING_TTL_MS = 30000
+let cloudPingCache = { at: 0, result: null }
 const AUTH_TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
 const AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET ?? 'invest-track-dev-secret'
 
@@ -793,12 +795,19 @@ export default async function handler(req, res) {
 
     if (pathname === '/api/health') {
       const cloudReady = isCloudDatabaseConfigured()
+      // Real round-trip to the database: a paused Supabase project used to report "ok" here.
+      if (cloudReady && Date.now() - cloudPingCache.at > CLOUD_PING_TTL_MS) {
+        cloudPingCache = { at: Date.now(), result: await pingCloudDatabase() }
+      }
+      const cloudPing = cloudReady ? cloudPingCache.result : null
       sendJson(res, 200, {
         status: 'ok',
         provider: 'yahoo',
         runtime: 'vercel-function',
         // "supabase" = dados persistem; "memoria" = dados somem a cada redeploy/cold start.
         cloud: cloudReady ? 'supabase' : 'memoria',
+        cloudReachable: cloudPing ? cloudPing.ok : null,
+        cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
         cloudDetails: {
           hasUrl: Boolean(String(process.env.SUPABASE_URL ?? '').trim()),
           hasServiceKey: Boolean(String(process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()),

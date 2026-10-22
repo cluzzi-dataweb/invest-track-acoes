@@ -50,6 +50,24 @@ async function requestSupabase(url, options) {
   return response.json()
 }
 
+// Cheap reachability probe used by /api/health. Never throws.
+export async function pingCloudDatabase(timeoutMs = 5000) {
+  if (!isCloudDatabaseConfigured()) {
+    return { ok: false, error: 'nao configurado' }
+  }
+
+  try {
+    await requestSupabase(getRestUrl(SUPABASE_USERS_TABLE, '?select=id&limit=1'), {
+      method: 'GET',
+      headers: buildHeaders(),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    return { ok: true, error: null }
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? 'falha').slice(0, 160) }
+  }
+}
+
 export async function getCloudUserByEmail(email) {
   if (!isCloudDatabaseConfigured()) {
     return null
