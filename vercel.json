@@ -24,6 +24,10 @@
     {
       "src": "lib/backup.js",
       "use": "@vercel/static"
+    },
+    {
+      "src": "lib/cloudSync.js",
+      "use": "@vercel/static"
     }
   ],
   "routes": [
