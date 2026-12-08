@@ -1,42 +1,30 @@
-# Publicacao da versao 20261208-5 (F1 + F1.1 + Etapa 1) — procedimento e rollback
+# Publicacao (F1 + F1.1 + Etapa 1, versao 20261208-6) — procedimento e rollback
 
 Nada aqui deve ser executado sem autorizacao especifica.
 
-## Estado verificado em 2026-12-08 (sem expor valores)
+## Estado em 2026-12-08 (versao 20261208-6)
 
-- Producao atual: deploy de 2026-10-22 (commit ~6ad2752), projeto Vercel `invest-track-acoes`.
-- `AUTH_TOKEN_SECRET` existe em Production/Preview/Development (`vercel env ls`, so nomes).
-- Teste direto: token assinado com o segredo padrao do codigo foi RECUSADO em producao
-  (`GET /api/auth/me` -> 401, igual ao controle com assinatura aleatoria). A producao
-  nao usa o segredo padrao. O tamanho do segredo nao foi lido; apos o deploy,
-  `/api/health` mostra `authSecretConfigured` (16+ caracteres) sem revelar o valor.
-- Nenhum segredo no historico do git (o `.env` commitado no inicio so tinha `VITE_*`).
+- Segredos de login: tres valores aleatorios independentes (48 bytes de `crypto.randomBytes`,
+  gerados direto no `vercel env add`, nunca exibidos): Production e Preview como
+  "sensitive", Development separado. `/api/health` mostra `authSecretStrong` sem o valor.
+- Prova da rotacao: token de conta de teste assinado com o segredo antigo -> 401
+  (`/api/auth/me` e `/api/legacy-cloud/data`) no deploy novo.
+- Rotas antigas `/api/storage/*` e `/api/cloud/data` -> 410 (sem uso pelo app atual).
+- Producao sem banco: contas e dados -> 503 (nunca "salvo" em memoria). Health:
+  `cloudDurable`, `cloudRequired`.
+- Copias antes de cada versao: (1) no aparelho, por conta (local + nuvem), com botao
+  "Restaurar copia automatica"; (2) no servidor, linha `snapshot:legacy:<id>:<commit>` na
+  tabela da nuvem antes da 1a gravacao de cada conta em cada deploy (nao exposta por rota;
+  recuperacao manual pelo painel do Supabase).
 
-## Antes do deploy
+## Checklist de publicacao
 
-1. `npm test` (todos passando).
-2. Cada aparelho: "Exportar backup" (leva carteira, vendas, watchlist, alertas,
-   trailing com validacao/auditoria e historico de decisoes).
-3. Fechar/recarregar abas antigas do app depois do deploy: a versao antiga nao
-   consegue mais gravar na nuvem (recebe 428 "recarregue a pagina"). E proposital:
-   ela apagaria validacao do trailing, auditoria e exclusoes.
-
-## Deploy
-
-1. Commit e push da branch; deploy de Preview primeiro (`vercel`), conferir:
-   - `GET /api/health`: `authAvailable: true`, `authSecretConfigured: true`,
-     `decisionHistory: false` (continua desligado).
-   - Entrar, conferir carteira, salvar na nuvem, abrir em outro aparelho.
-2. Promover para producao (`vercel --prod` ou promote do Preview).
-3. Sessoes: o segredo nao muda, entao ninguem precisa entrar de novo.
-
-## Se `authSecretConfigured` vier `false` depois do deploy
-
-O login continua funcionando (segredo proprio, mas curto); o historico na nuvem fica
-bloqueado. Rotacao recomendada (com autorizacao):
-1. Gerar segredo novo (48+ caracteres aleatorios) e trocar em Production na Vercel.
-2. Redeploy. Todos os tokens antigos deixam de valer: cada aparelho pede login de novo.
-   Os dados locais e da nuvem nao sao afetados (o app pergunta antes de descartar algo).
+1. `npm test`; Preview (push da branch) com `/api/health`, conta de teste em 2 aparelhos,
+   gravacao simultanea, versao antiga (428), rotas antigas (410), token antigo (401).
+2. Merge na `main` = producao (projeto ligado ao GitHub).
+3. Depois: health (`cloud: supabase`, `cloudReachable`, `authSecretStrong`), versao do
+   app/motor, conta de teste no banco real (gravacao, leitura, concorrencia 201/409).
+4. Abas abertas antes do deploy: recarregar. Apos rotacao de segredo: entrar de novo.
 
 ## Rollback do codigo — o que de fato acontece
 

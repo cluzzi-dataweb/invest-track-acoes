@@ -1,12 +1,13 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase } from '../server/cloudDatabase.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
 import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
 import { parseChartHistory, parseChartQuote } from '../server/yahooChart.js'
 import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from '../server/decisionHistoryStore.js'
 import { createDecisionRoutes } from '../server/decisionRoutes.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
+import { createCloudSnapshotter } from '../server/cloudSnapshot.js'
 import { CLOUD_UNAVAILABLE_MESSAGE, RETIRED_MESSAGE, cloudBlocked, isRetiredRoute, requiresDurableCloud } from '../server/cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
@@ -69,6 +70,13 @@ const handleLegacyCloudPut = createVersionedCloudPut({
         write: async (key, value) => { cloudByUserCache.set(key, { userId: key, ...value }) },
       }),
   log: (error) => console.error('[legacy-cloud]', error?.message || error),
+})
+// Copia da nuvem de cada conta antes da 1a gravacao em cada deploy (server/cloudSnapshot.js).
+const snapshotLegacyCloud = createCloudSnapshotter({
+  read: (key) => getCloudDataByUserId(key),
+  write: (key, data) => writeCloudDataByUserId(key, data),
+  deployTag: String(process.env.VERCEL_GIT_COMMIT_SHA || process.env.VERCEL_DEPLOYMENT_ID || '').slice(0, 12),
+  log: (error) => console.error('[snapshot]', error?.message || error),
 })
 const CLOUD_PING_TTL_MS = 30000
 let cloudPingCache = { at: 0, result: null }
@@ -700,6 +708,7 @@ export default async function handler(req, res) {
       }
 
       if (req.method === 'PUT') {
+        if (isCloudDatabaseConfigured()) await snapshotLegacyCloud(`legacy:${auth.userId}`)
         const out = await handleLegacyCloudPut({ userId: auth.userId, body: requestBody })
         sendJson(res, out.status, out.body)
         return
