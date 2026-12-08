@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261208-6";
+const APP_VERSION = "20261208-7";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1441,6 +1441,7 @@ function getMarketSnapshot(ticker) {
   const splits = Array.isArray(histEntry?.splits) ? histEntry.splits : [];
   // Sem fetchedAt: a hora da BUSCA nao prova a hora do negocio.
   const quote = cacheEntry?.data || null;
+  if (window.Evaluation) return window.Evaluation.marketSnapshot({ quote, history: historical, splits }, Date.now());
   if (!M) {
     return { quoteState: { status: "unavailable", label: "Indisponivel", price: NaN, actionable: false, analysisValid: false, triggerValid: false }, historical, splits, historyState: { status: "empty", usable: false, completed: [] }, technicalFresh: false, sma50: null, rsi: null, dayDropPct: NaN, latestVolume: NaN, avgVolume: NaN };
   }
@@ -2059,17 +2060,8 @@ async function fetchStockPrice(ticker) {
   try {
     const payload = await fetchApiJson(`/api/market/quote/${encodeURIComponent(cleanTicker)}`);
     // A idade e julgada por MarketData.classifyQuote (calendario da B3), nao aqui.
-    const data = {
-      ticker: cleanTicker,
-      name: payload?.quote?.name || cleanTicker,
-      price: toNumber(payload?.quote?.regularMarketPrice, NaN),
-      variationPct: toNumber(payload?.quote?.regularMarketChangePercent, 0),
-      source: "backend",
-      priceKind: payload?.quote?.priceKind || "last-trade",
-      quoteTime: payload?.quote?.regularMarketTime || null
-    };
-
-    if (!Number.isFinite(data.price) || data.price <= 0) {
+    const data = window.Evaluation.quoteFromApi({ ...payload?.quote, ticker: cleanTicker }, "backend");
+    if (!data) {
       throw new Error("cotacao backend invalida");
     }
 
@@ -2107,24 +2099,8 @@ async function prefetchQuotesBatch(tickers) {
     const quotes = Array.isArray(payload?.quotes) ? payload.quotes : [];
 
     for (const quote of quotes) {
-      const cleanTicker = normalizeTicker(quote?.ticker);
-      const price = toNumber(quote?.regularMarketPrice, NaN);
-
-      if (!cleanTicker || !Number.isFinite(price) || price <= 0) {
-        continue;
-      }
-
-      const data = {
-        ticker: cleanTicker,
-        name: quote?.name || cleanTicker,
-        price,
-        variationPct: toNumber(quote?.regularMarketChangePercent, 0),
-        source: "backend-batch",
-        priceKind: quote?.priceKind || "last-trade",
-        quoteTime: quote?.regularMarketTime || null
-      };
-
-      state.quoteCache.set(cleanTicker, { data, fetchedAt: Date.now() });
+      const data = window.Evaluation.quoteFromApi(quote, "backend-batch");
+      if (data) state.quoteCache.set(data.ticker, { data, fetchedAt: Date.now() });
     }
   } catch {
     // keep per-ticker fallback flow when batch endpoint is unavailable
@@ -2215,19 +2191,7 @@ async function fetchAnalystData(ticker) {
       ? `${analystBase.replace(/\/$/, "")}/${encodeURIComponent(cleanTicker)}`
       : `${normalizeApiPath(analystBase)}/${encodeURIComponent(cleanTicker)}`;
     const payload = await fetchApiJson(endpoint);
-    const data = {
-      ticker: cleanTicker,
-      targetMean: toNumber(payload?.targetMean, NaN),
-      targetMin: toNumber(payload?.targetMin, NaN),
-      targetMax: toNumber(payload?.targetMax, NaN),
-      distribution: payload?.distribution && typeof payload.distribution === "object" ? payload.distribution : null,
-      recommendation: payload?.recommendation || "-",
-      recommendationRaw: payload?.recommendationRaw || "",
-      analystsCount: toNumber(payload?.analystsCount, 0),
-      stale: payload?.stale === true,
-      available: true,
-      source: "backend"
-    };
+    const data = window.Evaluation.analystFromApi(payload, cleanTicker);
     state.analystCache.set(cleanTicker, { data, fetchedAt: Date.now() });
     return data;
   } catch {
@@ -2830,25 +2794,21 @@ function getComputedPortfolioRows() {
 // cobertura parcial = limite superior) e entrega tudo ao motor (lib/engine.js).
 // finalSignal / finalSignalReason sao apenas atalhos para row.decision.
 function applyPortfolioContext(rows) {
-  const K = window.Concentration;
-  const limits = K ? K.resolveLimits(state.settings) : { maxWeightToBuy: 25, rebalanceWeight: 35 };
-  const assessment = K
-    ? K.assessConcentration(rows.map((row, index) => ({ id: index, value: row.currentValue })), limits)
-    : null;
-
-  return rows.map((row, index) => {
-    // Sem o modulo, nao ha como avaliar: bloqueia aumento de posicao (falha segura).
-    const conc = assessment ? assessment.byId.get(index) : { weightPct: NaN, kind: "unknown", buyAllowed: false, rebalance: false, applies: true, reason: "modulo de concentracao indisponivel" };
-    const withWeight = {
-      ...row,
-      weightPct: conc.weightPct,
-      weightKind: conc.kind,
-      concentration: conc,
-      concentrationCoverage: assessment ? assessment.coverage : null
-    };
-    const decision = evaluatePositionRow(withWeight, conc, limits);
-    return { ...withWeight, decision, finalSignal: decision.decision, finalSignalReason: decision.headline };
-  });
+  const Ev = window.Evaluation;
+  if (!Ev) {
+    return rows.map((row) => {
+      const decision = noEngineResult(row.ticker, "position");
+      return { ...row, weightPct: NaN, weightKind: "unknown", concentration: null, concentrationCoverage: null, decision, finalSignal: decision.decision, finalSignalReason: decision.headline };
+    });
+  }
+  return Ev.evaluatePositions(rows, {
+    settings: state.settings,
+    trailingHighs: state.trailingHighs,
+    trailingMeta: state.trailingMeta,
+    previousProtection: previousProtectionFor,
+    fmt: fmtDate,
+    params: engineParams()
+  }).map((row) => ({ ...row, finalSignal: row.decision.decision, finalSignalReason: row.decision.headline }));
 }
 
 // ===========================================================================
@@ -2867,78 +2827,17 @@ const DECISION_META = {
 
 const SOURCE_LABEL = { carteira: "Carteira", watchlist: "Watchlist", top10: "Top 10" };
 
-function quoteSourceLabel(source) {
-  const s = String(source || "");
-  if (!s || s === "unavailable") return null;
-  if (s.startsWith("historical")) return "Yahoo Finance (historico diario)";
-  if (s === "top10") return "Top 10 (servidor)";
-  return "Yahoo Finance";
-}
-
-function fmtDayKey(key) {
-  if (!key) return null;
-  const [y, m, d] = String(key).split("-");
-  return d && m && y ? `${d}/${m}/${y}` : String(key);
-}
-
+// Entradas do motor: lib/evaluation.js (as mesmas usadas pela avaliacao diaria no servidor).
 function engineQuoteInput(quoteState, quote) {
-  return {
-    price: quoteState?.price,
-    status: quoteState?.status,
-    label: quoteState?.label,
-    analysisValid: quoteState?.analysisValid === true,
-    triggerValid: quoteState?.triggerValid === true,
-    quoteTime: quote?.quoteTime ? fmtDate(quote.quoteTime) : null,
-    source: quoteSourceLabel(quote?.source),
-    sourceDelayMin: toNumber(quoteState?.sourceDelayMin, 15),
-    calendarEstimated: quoteState?.calendarEstimated === true
-  };
+  return window.Evaluation.engineQuoteInput(quoteState, quote, fmtDate);
 }
 
 function engineHistoryInput(market) {
-  const h = market?.historyState || {};
-  return {
-    usable: market?.technicalFresh === true,
-    status: h.status,
-    reason: h.reason,
-    sma50: market?.sma50,
-    rsi: market?.rsi,
-    dayChangePct: market?.dayDropPct,
-    latestVolume: market?.latestVolume,
-    avgVolume: market?.avgVolume,
-    sessions: Array.isArray(h.completed) ? h.completed.length : null,
-    lastSessionKey: fmtDayKey(h.lastSessionKey)
-  };
+  return window.Evaluation.engineHistoryInput(market);
 }
 
 function engineAnalystInput(analyst) {
-  const a = analyst || {};
-  return {
-    available: a.available === true,
-    analystsCount: toNumber(a.analystsCount, 0),
-    targetMean: toNumber(a.targetMean, NaN),
-    targetMin: toNumber(a.targetMin, NaN),
-    targetMax: toNumber(a.targetMax, NaN),
-    distribution: a.distribution || null,
-    recommendationRaw: a.recommendationRaw || a.recommendation || "",
-    fetchedAt: a.fetchedAt ? fmtDate(a.fetchedAt) : null,
-    source: a.available ? (a.source === "top10" ? "Top 10 (servidor)" : "Yahoo Finance (consenso)") : null
-  };
-}
-
-function engineTrailingInput(asset, ticker) {
-  if (!(toNumber(asset?.trailingStop, NaN) > 0)) return null;
-  const meta = state.trailingMeta[ticker];
-  const reliable = isTrailingHighReliable(ticker);
-  const stored = toNumber(state.trailingHighs[ticker], NaN);
-  return {
-    reliable,
-    status: meta?.status || (reliable ? "none" : "pending"),
-    high: reliable ? stored : NaN,
-    storedHigh: stored,
-    suggestedHigh: toNumber(meta?.suggestedHigh, NaN),
-    reason: meta?.reason || (reliable ? "" : "maxima ainda nao validada contra o historico")
-  };
+  return window.Evaluation.engineAnalystInput(analyst, fmtDate);
 }
 
 function noEngineResult(ticker, context) {
@@ -2964,13 +2863,6 @@ function engineParams() {
   return _engineParamsCache.value;
 }
 
-function runEngine(input) {
-  const E = window.Engine;
-  if (!E || typeof E.evaluate !== "function") return noEngineResult(input.ticker, input.context);
-  const p = engineParams();
-  return p ? E.evaluate(input, p.config, p.paramsId) : E.evaluate(input);
-}
-
 // Ultima protecao identificada por ativo no historico (R01 nao esconde protecao critica).
 let _prevProtectionCache = { history: null, value: {} };
 function previousProtectionFor(ticker) {
@@ -2981,30 +2873,6 @@ function previousProtectionFor(ticker) {
   }
   const prev = _prevProtectionCache.value[ticker];
   return prev ? { protections: prev.protections, at: fmtDate(prev.at) } : null;
-}
-
-function evaluatePositionRow(row, concentration, limits) {
-  const asset = row.asset;
-  return runEngine({
-    ticker: row.ticker,
-    context: "position",
-    quote: engineQuoteInput(row.quoteState, row.quote),
-    history: engineHistoryInput(row.market),
-    analyst: engineAnalystInput(row.analyst),
-    position: {
-      quantity: toNumber(asset.quantity, NaN),
-      avgPrice: toNumber(asset.avgPrice, NaN),
-      pnlPct: row.pnlPct,
-      buyMorePrice: toNumber(asset.buyMorePrice, NaN),
-      stopLossPct: toNumber(asset.stopLoss, NaN),
-      trailingPct: toNumber(asset.trailingStop, NaN),
-      sellTarget: toNumber(asset.sellTargetPrice, NaN)
-    },
-    trailing: engineTrailingInput(asset, row.ticker),
-    previous: previousProtectionFor(row.ticker),
-    concentration,
-    limits
-  });
 }
 
 // Ativo fora da carteira (watchlist / Top 10). fallback: dados do Top 10 quando
@@ -3019,13 +2887,9 @@ function evaluateWatchTicker(ticker, fallback = {}) {
   }
   const cached = state.analystCache.get(ticker)?.data;
   const analyst = cached && cached.available ? cached : (fallback.analyst || cached || { available: false });
-  const result = runEngine({
-    ticker,
-    context: "watch",
-    quote: engineQuoteInput(quoteState, quote),
-    history: engineHistoryInput(market),
-    analyst: engineAnalystInput(analyst)
-  });
+  const result = window.Evaluation
+    ? window.Evaluation.evaluateWatch({ ticker, quoteState, quote, market, analyst }, { fmt: fmtDate, params: engineParams() })
+    : noEngineResult(ticker, "watch");
   return { result, quoteState, quote, analyst };
 }
 

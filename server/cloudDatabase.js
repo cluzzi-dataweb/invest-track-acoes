@@ -172,3 +172,20 @@ export async function writeCloudDataByUserId(userId, data) {
     updatedAt: item.updated_at ?? null,
   }
 }
+
+// Linhas cujo user_id comeca com o prefixo (ex.: "legacy:" = dados do app de cada conta).
+// Somente leitura, paginado. Usado pela avaliacao diaria no servidor.
+export async function listCloudRowsByPrefix(prefix, { pageSize = 200, maxRows = 5000 } = {}) {
+  if (!isCloudDatabaseConfigured()) {
+    throw new Error('Banco em nuvem nao configurado.')
+  }
+  const out = []
+  for (let offset = 0; offset < maxRows; offset += pageSize) {
+    const query = `?user_id=like.${encodeURIComponent(`${prefix}*`)}&select=user_id,data,updated_at&order=user_id.asc&limit=${pageSize}&offset=${offset}`
+    const rows = await requestSupabase(getRestUrl(SUPABASE_CLOUD_TABLE, query), { method: 'GET', headers: buildHeaders() })
+    const list = Array.isArray(rows) ? rows : []
+    for (const r of list) out.push({ key: r.user_id, data: r.data, updatedAt: r.updated_at ?? null })
+    if (list.length < pageSize) break
+  }
+  return out
+}

@@ -1,6 +1,8 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, listCloudRowsByPrefix, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createDailyEvaluation, DAILY_EVAL_STATUS_KEY } from '../server/dailyEvaluation.js'
+import { analystFromApi, quoteFromApi } from '../lib/evaluation.js'
 import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
 import { parseChartHistory, parseChartQuote } from '../server/yahooChart.js'
@@ -79,6 +81,69 @@ const snapshotLegacyCloud = createCloudSnapshotter({
   log: (error) => console.error('[snapshot]', error?.message || error),
 })
 const CLOUD_PING_TTL_MS = 30000
+
+// Avaliacao diaria (Vercel Cron, vercel.json). Dados de mercado: as mesmas funcoes das
+// rotas /api/market/*, uma busca por ativo para todas as contas.
+async function loadMarketForEvaluation(tickers) {
+  const market = new Map(tickers.map((t) => [t, {}]))
+  try {
+    for (const q of await getQuotesByTickers(tickers)) {
+      const quote = quoteFromApi(q, 'backend-batch')
+      if (quote && market.has(quote.ticker)) market.get(quote.ticker).quote = quote
+    }
+  } catch (error) {
+    console.error('[daily-eval] cotacoes', error?.message || error)
+  }
+  const queue = [...tickers]
+  const worker = async () => {
+    while (queue.length) {
+      const t = queue.shift()
+      const entry = market.get(t)
+      try {
+        const h = await getHistoricalDataByTicker(t, '6mo', '1d')
+        entry.history = Array.isArray(h) ? h : h.points
+        entry.splits = Array.isArray(h) ? [] : h.splits
+      } catch {}
+      try {
+        const a = await getAnalystConsensusByTicker(t)
+        if (a?.available) entry.analyst = analystFromApi(a, t)
+      } catch {}
+    }
+  }
+  await Promise.all([1, 2, 3, 4].map(worker))
+  return market
+}
+
+const runDailyEvaluation = createDailyEvaluation({
+  listAccounts: async () => (await listCloudRowsByPrefix('legacy:')).map((r) => ({ userId: r.key.slice('legacy:'.length), data: r.data || {} })),
+  loadMarket: loadMarketForEvaluation,
+  store: decisionHistoryStore,
+  readStatus: async () => (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null,
+  writeStatus: (status) => writeCloudDataByUserId(DAILY_EVAL_STATUS_KEY, status),
+  enabled: () => isCloudDatabaseConfigured() && isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
+  log: (error) => console.error('[daily-eval]', error?.message || error),
+})
+
+// So o agendador da Vercel (Authorization: Bearer CRON_SECRET) dispara a avaliacao.
+function isCronAuthorized(req) {
+  const secret = String(process.env.CRON_SECRET ?? '').trim()
+  if (secret.length < 32) return false
+  const got = Buffer.from(String(req.headers?.authorization ?? ''))
+  const want = Buffer.from(`Bearer ${secret}`)
+  return got.length === want.length && crypto.timingSafeEqual(got, want)
+}
+
+const DAILY_EVAL_STATUS_TTL_MS = 5 * 60000
+let dailyEvalStatusCache = { at: 0, value: null }
+async function dailyEvalSummary() {
+  if (!isCloudDatabaseConfigured()) return null
+  if (Date.now() - dailyEvalStatusCache.at > DAILY_EVAL_STATUS_TTL_MS) {
+    let s = null
+    try { s = (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null } catch {}
+    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, recorded: s.recorded, accounts: s.accounts, tickers: s.tickers, errors: (s.errors || []).length } }
+  }
+  return dailyEvalStatusCache.value
+}
 let cloudPingCache = { at: 0, result: null }
 const AUTH_TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
 
@@ -668,6 +733,18 @@ export default async function handler(req, res) {
       return
     }
 
+    if (pathname === '/api/cron/daily-eval') {
+      if (!isCronAuthorized(req)) {
+        sendJson(res, 401, { error: 'Nao autorizado.' })
+        return
+      }
+      const final = ['1', 'true'].includes(String(url.searchParams.get('final') ?? '').toLowerCase())
+      const status = await runDailyEvaluation({ final })
+      dailyEvalStatusCache = { at: 0, value: null }
+      sendJson(res, status.lastStatus === 'erro' ? 500 : 200, status)
+      return
+    }
+
     // Historico de decisoes (tabela propria). Desligado sem DECISION_HISTORY_ENABLED=1.
     if (pathname === '/api/decisions') {
       const auth = verifyToken(getBearerToken(req))
@@ -742,6 +819,8 @@ export default async function handler(req, res) {
         cloudRequired: requiresDurableCloud(),
         cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
         decisionHistory: isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
+        // Ultima avaliacao automatica (app fechado): quando, resultado e falhas (contagem).
+        dailyEval: await dailyEvalSummary(),
         // So indica SE existe segredo proprio (nunca o valor).
         authAvailable: isAuthAvailable(),
         authSecretConfigured: isAuthSecretConfigured(),
