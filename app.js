@@ -939,7 +939,32 @@ async function pushLegacyCloudVersioned() {
   throw new Error("conflito de sincronizacao");
 }
 
-async function syncLegacyCloudData(showMessage = false) {
+// Um envio por vez neste aparelho: chamadas durante um envio aguardam e geram no
+// maximo UM envio seguinte (com o estado mais novo). Evita conflitos consigo mesmo e
+// requisicoes repetidas.
+let _cloudSyncRun = null;
+let _cloudSyncAgain = false;
+let _cloudSyncAgainMessage = false;
+function syncLegacyCloudData(showMessage = false) {
+  if (_cloudSyncRun) {
+    _cloudSyncAgain = true;
+    _cloudSyncAgainMessage = _cloudSyncAgainMessage || showMessage;
+    return _cloudSyncRun.then(() => _cloudSyncFollowUp || true);
+  }
+  _cloudSyncRun = runLegacyCloudSync(showMessage).finally(() => {
+    _cloudSyncRun = null;
+    if (_cloudSyncAgain) {
+      const msg = _cloudSyncAgainMessage;
+      _cloudSyncAgain = false;
+      _cloudSyncAgainMessage = false;
+      _cloudSyncFollowUp = syncLegacyCloudData(msg).finally(() => { _cloudSyncFollowUp = null; });
+    }
+  });
+  return _cloudSyncRun;
+}
+let _cloudSyncFollowUp = null;
+
+async function runLegacyCloudSync(showMessage = false) {
   if (!state.session.user || !state.session.token) {
     if (showMessage) {
       window.alert("Entre com sua conta para salvar na nuvem.");
