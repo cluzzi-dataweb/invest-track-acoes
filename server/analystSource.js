@@ -12,7 +12,10 @@ function toYahooSymbol(ticker) {
   return `${normalizeTicker(ticker)}.SA`
 }
 
+// null/undefined/'' sao ausentes: Number(null) seria 0 (alvo de R$ 0).
 function num(value, fallback = NaN) {
+  if (value === null || value === undefined) return fallback
+  if (typeof value === 'string' && value.trim() === '') return fallback
   const n = Number(value)
   return Number.isFinite(n) ? n : fallback
 }

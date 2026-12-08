@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-app-version="20261208-6">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -198,18 +198,54 @@
         patchNodeInsertion();
       })();
     </script>
-    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./style.css?v=20261208-6" />
   </head>
   <body>
     <div id="app"></div>
+    <!-- Uma versao para todos os modulos, inclusive dependencias internas
+         (ex.: signals.js -> marketData.js): evita misturar motor antigo e novo em cache.
+         test/versioning.test.js verifica que todos os lib/*.js estao aqui. -->
+    <script type="importmap">
+      {
+        "imports": {
+          "./lib/consensus.js": "./lib/consensus.js?v=20261208-6",
+          "./lib/backup.js": "./lib/backup.js?v=20261208-6",
+          "./lib/cloudSync.js": "./lib/cloudSync.js?v=20261208-6",
+          "./lib/b3Calendar.js": "./lib/b3Calendar.js?v=20261208-6",
+          "./lib/marketData.js": "./lib/marketData.js?v=20261208-6",
+          "./lib/signals.js": "./lib/signals.js?v=20261208-6",
+          "./lib/alerts.js": "./lib/alerts.js?v=20261208-6",
+          "./lib/trailing.js": "./lib/trailing.js?v=20261208-6",
+          "./lib/concentration.js": "./lib/concentration.js?v=20261208-6",
+          "./lib/engine.js": "./lib/engine.js?v=20261208-6",
+          "./lib/decisionHistory.js": "./lib/decisionHistory.js?v=20261208-6"
+        }
+      }
+    </script>
     <script type="module">
-      import * as Consensus from './lib/consensus.js?v=20261022-1'
-      import * as Backup from './lib/backup.js?v=20261022-1'
-      import * as CloudSync from './lib/cloudSync.js?v=20261022-1'
+      import * as Consensus from './lib/consensus.js'
+      import * as Backup from './lib/backup.js'
+      import * as CloudSync from './lib/cloudSync.js'
+      import * as B3Calendar from './lib/b3Calendar.js'
+      import * as MarketData from './lib/marketData.js'
+      import * as Signals from './lib/signals.js'
+      import * as Alerts from './lib/alerts.js'
+      import * as Trailing from './lib/trailing.js'
+      import * as Concentration from './lib/concentration.js'
+      import * as Engine from './lib/engine.js'
+      import * as DecisionHistory from './lib/decisionHistory.js'
       window.Consensus = Consensus
       window.Backup = Backup
       window.CloudSync = CloudSync
+      window.B3Calendar = B3Calendar
+      window.MarketData = MarketData
+      window.Signals = Signals
+      window.Alerts = Alerts
+      window.Trailing = Trailing
+      window.Concentration = Concentration
+      window.Engine = Engine
+      window.DecisionHistory = DecisionHistory
     </script>
-    <script src="./app.js?v=20261022-1" defer></script>
+    <script src="./app.js?v=20261208-6" defer></script>
   </body>
 </html>

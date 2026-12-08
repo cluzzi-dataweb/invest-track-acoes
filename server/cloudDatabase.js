@@ -7,6 +7,11 @@ export function isCloudDatabaseConfigured() {
   return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY)
 }
 
+// Configuracao para a gravacao versionada (server/cloudVersioning.js).
+export function getCloudWriteConfig() {
+  return { url: SUPABASE_URL, serviceKey: SUPABASE_SERVICE_ROLE_KEY, table: SUPABASE_CLOUD_TABLE }
+}
+
 function buildHeaders(preferRepresentation = false, preferMerge = false) {
   const headers = {
     apikey: SUPABASE_SERVICE_ROLE_KEY,

@@ -1,0 +1,54 @@
+---
+name: b3-monitor
+description: Use before changing decisions, quotes, alerts, trailing, screens, versioning or tests in the B3 Monitor app (app.js, lib/*.js, server/, api/). Holds the data-quality and no-contradiction rules learned in F0-F1 and the cheapest way to verify a change.
+---
+
+# B3 Monitor — regras de trabalho
+
+## Decisao: um motor so
+- Toda decisao exibida sai de `lib/engine.js` (`evaluate`). Telas (central, carteira, alertas, Top 10, watchlist, Orion, analise) leem `row.decision` ou `decisionIndexFor(rows)`. Nunca escrever `finalSignal = "COMPRAR"` ou motivo fora do motor (`test/consistency.test.js` barra).
+- Precedencia (ordem das regras R01..R17): protecao valida > protecao pendente > qualidade dos dados > riscos > concentracao > atratividade > momento > consenso.
+- O texto do motivo nasce na propria regra, com os numeros que ela usou. Nada de "probabilidade", "confianca %" ou score como chance de lucro.
+- Ausencia de dado nunca e neutra: vira `DADOS INSUFICIENTES`, `AGUARDAR` ou bloqueio, nunca `MANTER`/`COMPRAR` por falta de informacao.
+- Queda de preco, faixa de recompra, preco abaixo do medio ou RSI baixo sao contexto, nunca motivo de compra sozinhos.
+
+## Qualidade dos dados de mercado
+- Yahoo B3 tem atraso de ~15 min: gatilho e "identificado com cotacao atrasada", confirmar na corretora. O app nao substitui ordem de stop.
+- `classifyQuote`: `analysisValid` (pode decidir) != `triggerValid` (pode disparar stop/trailing/alvo). Fechamento anterior com pregao aberto nunca e preco atual.
+- `fetchedAt` nao e horario do negocio. Preco medio nunca entra como cotacao.
+- Calendario B3: 2026 oficial; outros anos estimados (`calendarEstimated`), mostrar como tal.
+- Trailing: maxima so e usada com meta valida (`isTrailingReliable`). `createdAt` e data PRESUMIDA: nunca corrige maxima sozinho (vira revisao). Meta e audit sincronizam na nuvem.
+- Peso com cotacoes faltando e limite superior (`≤`): aporte bloqueado ate confirmar.
+
+## Mudancas que quebram em silencio
+- Versao unica: `APP_VERSION` (app.js) = `data-app-version` = todo `?v=` e import map do index.html. Lib nova: import map + shim `window.X` + `vercel.json` builds. `test/versioning.test.js` cobre.
+- Arquivos com CRLF (app.js, style.css, index.html): editar normalizando para LF e gravar CRLF; patch textual falha com final de linha misto.
+- Backend em dobro: `server/index.js` (dev) e `api/index.js` (Vercel) — toda rota/health muda nos dois; logica comum vai em `server/*.js` compartilhado.
+
+## Sincronizacao e historico (F1.1)
+- Envio a nuvem e ler-mesclar-gravar (`mergeBeforePush`), nunca PUT cego do estado local: aparelho parado sobrescrevia maxima/carteira mais nova. Erro no GET (exceto 404) = nao envia.
+- Trailing: identidade = `meta.since` (= `trailingSince` da ativacao), versao = `meta.updatedAt`. Mesma ativacao: confiavel vence suspeita; duas confiaveis = maior maxima. Ativacao diferente nunca ressuscita maxima antiga. Revalidar sem mudanca nao avanca `updatedAt`. O merge nunca confirma maxima sozinho.
+- Historico de decisoes: id pelo EVENTO DE MERCADO (horario do negocio ou pregao), nunca relogio local; periodico = 1 por pregao e base (close/intraday/unavailable). Imutavel; nada recalculado.
+- Pendentes de envio ficam em fila propria por conta; poda e limite de armazenamento nunca removem pendentes nem a ultima mudanca do ativo. Reenvio a cada ciclo e no evento `online`.
+- Rotas por usuario: `user_id` so do token; rota compartilhada em `server/decisionRoutes.js` para os dois backends. Recurso sensivel so liga com `AUTH_TOKEN_SECRET` proprio (o padrao de dev torna tokens forjaveis).
+- Historico diario (graficos/SMA) e por pregao: cache ate o fechamento seguinte, backoff em falha; buscar a cada ciclo de cotacao estoura limite.
+- Ler-mesclar-gravar so e seguro com versao: PUT leva `baseUpdatedAt` e o servidor grava com `UPDATE ... WHERE updated_at = base` (`server/cloudVersioning.js`); 409 = combinar de novo; PUT sem versao = 428 (aba antiga apagaria campos que nao conhece).
+- Trailing: correcao manual grava `correctedAt` (levado adiante na mesma ativacao); nada anterior a ela vale, nem maxima maior. Avaliacao nao confiavel mais nova do MESMO valor derruba a validacao antiga.
+- Exclusao de posicao grava `portfolioDeletions[TICKER] = data`; so edicao posterior vence. Sem isso aparelho desatualizado ressuscita o ativo.
+- Rollback nao e neutro: a versao antiga monta o payload com lista fixa de campos e APAGA da nuvem o que nao conhece. Conferir `git show <deploy>:app.js` antes de prometer preservacao.
+- Segredo de token: `server/authSecret.js`; em producao (VERCEL=1/NODE_ENV=production) sem segredo proprio = login 503. Verificar producao sem ler o valor: `vercel env ls` (nomes) + token forjado com o segredo padrao em `/api/auth/me` deve dar 401.
+- Publicacao: Vercel ligada ao GitHub. Push em branch = Preview automatico; push/merge na `main` = PRODUCAO. Preview tem protecao (302): usar `MSYS_NO_PATHCONV=1 vercel curl /api/health --deployment <url>` (sem a variavel o Git Bash troca `/api/...` por caminho do Windows). Preview NAO tem `SUPABASE_URL`: nuvem em memoria por instancia (GET 404 e PUT 409 entre instancias sao artefato, nao bug).
+- Migrations: validar em Postgres real com PGlite (`npm i @electric-sql/pglite` no scratchpad) antes de qualquer ambiente; `$$` dentro de `node -e "..."` no bash vira o PID e quebra o corpo de funcao (aconteceu). `test/migrations.test.js` barra `$$` desbalanceado.
+- A API da 3333 roda com `node --watch`: editar `server/` reinicia esse processo (nao foi encerrado por nos, mas passa a rodar o codigo novo).
+
+## Armadilhas de ferramenta
+- Regex com barra invertida ou crases dentro de `node -e` no bash perde escapes em silencio (`/^\d{4}/` virou `/^d{4}/`). Usar Edit ou script em arquivo.
+
+## Verificar barato
+1. `npm test` (node --test, ~0,3 s). Casos de regressao com dados controlados em `test/engine.test.js` (ITUB4, TAEE11, WEGE3, VALE3, stop atrasado, fechamento anterior, concentracao parcial, sem analistas).
+2. Navegador so no fim: vite na 5173 + API ja existente na 3333, Edge headless `--remote-debugging-port` com perfil temporario; harness compara badge de cada tela com o indice unico e permite deslocar `Date.now` para simular o pregao seguinte.
+
+## Limites do usuario (permanentes)
+- Sem commit, push, deploy ou alteracao no Supabase de producao sem autorizacao. Migrations so locais.
+- Nao encerrar processos que nao foram iniciados na sessao (ex.: servidor da 3333 de origem nao confirmada). Encerrar os proprios conferindo PID e comando.
+- Nao inventar dados, nao executar operacoes financeiras, preservar carteira/historico/backups/config.

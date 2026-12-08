@@ -27,3 +27,9 @@ dist-ssr
 *.sw?
 
 .vercel
+
+# Dados locais do servidor de desenvolvimento (contas e nuvem de teste)
+server/data/users.json
+server/data/users-cloud/
+server/data/users-cloud-legacy/
+server/data/cloud/
