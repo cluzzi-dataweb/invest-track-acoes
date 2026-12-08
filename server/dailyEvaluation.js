@@ -20,7 +20,12 @@ import { consensusRows } from './marketDataStore.js'
 // Retrato do consenso do pregao (F2A). Nunca sobrescreve (chave ticker+pregao, ignore-duplicates)
 // e nunca usa dado coletado em outro dia. O que faltou na primeira coleta e buscado de novo,
 // direto na fonte, nas execucoes finais (20:30 e 22:30) enquanto houver tempo.
-async function recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft, log }) {
+// Folga reservada depois da recuperacao: gravar o consenso e o status antes do limite da Vercel.
+export const CONSENSUS_RESERVE_MS = 6000
+// Teto da recuperacao numa execucao (o resto fica para a proxima rodada).
+export const CONSENSUS_RECOVERY_MAX_MS = 15000
+
+async function recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft, now, log }) {
   const recorded = new Set(progress.consensusDone || [])
   const noCoverage = new Set(progress.consensusNoCoverage || [])
   for (const [t, e] of market) if (e?.analystNoCoverage) noCoverage.add(t)
@@ -28,9 +33,11 @@ async function recordConsensus({ consensus, market, accounts, progress, status, 
   const wanted = new Set()
   for (const acc of accounts) for (const t of tickersOf(acc.data)) wanted.add(t)
   let missing = [...wanted].filter((t) => !recorded.has(t) && !noCoverage.has(t) && !rows.some((r) => r.ticker === t))
-  if (final && missing.length && typeof consensus.loadAnalysts === 'function' && timeLeft() > 5000) {
+  const recoveryMs = Math.min(timeLeft() - CONSENSUS_RESERVE_MS, CONSENSUS_RECOVERY_MAX_MS)
+  if (final && missing.length && typeof consensus.loadAnalysts === 'function' && recoveryMs >= 2000) {
     try {
-      const fresh = await consensus.loadAnalysts(missing)
+      // Prazo efetivo: o que nao responder a tempo fica pendente para a proxima rodada.
+      const fresh = await consensus.loadAnalysts(missing, { timeoutMs: recoveryMs })
       for (const [t, e] of fresh) if (e?.analystNoCoverage) noCoverage.add(t)
       const more = consensusRows(fresh, info.dateKey)
       rows = rows.concat(more)
@@ -39,7 +46,8 @@ async function recordConsensus({ consensus, market, accounts, progress, status, 
     missing = [...wanted].filter((t) => !recorded.has(t) && !noCoverage.has(t) && !rows.some((r) => r.ticker === t))
   }
   try {
-    const r = rows.length ? await consensus.insertConsensus(rows) : { sent: 0, failed: [] }
+    const deadlineMs = now() + Math.max(2000, timeLeft() - 2000)
+    const r = rows.length ? await consensus.insertConsensus(rows, { deadlineMs }) : { sent: 0, failed: [] }
     const failed = new Set(r?.failed || [])
     for (const row of rows) if (!failed.has(row.ticker)) recorded.add(row.ticker)
     status.consensusRecorded = r?.sent ?? rows.length
@@ -271,14 +279,16 @@ export function createDailyEvaluation({
       log(error)
     }
 
-    // Consenso depois das decisoes (prioridade): usa o que ja foi baixado; recupera faltas.
-    if (consensus && status.lastStatus !== 'erro') {
-      await recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft: () => budgetMs - (now() - startedMs), log })
-    }
     progress.recorded = (progress.recorded || 0) + status.recorded
     progress.tickers = Math.max(progress.tickers || 0, status.tickers)
     status.progress = progress
     status.sessionRecorded = progress.recorded
+    // Consenso depois das decisoes (prioridade): usa o que ja foi baixado; recupera faltas.
+    // O progresso das contas e salvo ANTES, para um corte por tempo nunca perder o que foi feito.
+    if (consensus && status.lastStatus !== 'erro') {
+      await save()
+      await recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft: () => budgetMs - (now() - startedMs), now, log })
+    }
     if (status.lastStatus === 'ok') {
       status.lastSuccessAt = nowIso
       status.lastSuccessSession = info.dateKey

@@ -85,13 +85,14 @@ export function assetMapRows(map, fetchedAtIso) {
   return rows
 }
 
-export function createMarketDataStore({ url, serviceKey, fetchImpl = fetch } = {}) {
+export function createMarketDataStore({ url, serviceKey, fetchImpl = fetch, timeoutMs = 10000, now = () => Date.now() } = {}) {
   const base = String(url ?? '').replace(/\/$/, '')
   const configured = () => Boolean(base && serviceKey)
   const headers = (extra = {}) => ({ apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'Content-Type': 'application/json', ...extra })
-  async function send(table, conflict, resolution, rows) {
+  async function send(table, conflict, resolution, rows, ms = timeoutMs) {
     const response = await fetchImpl(`${base}/rest/v1/${table}?on_conflict=${conflict}`, {
       method: 'POST', headers: headers({ Prefer: `resolution=${resolution},return=minimal` }), body: JSON.stringify(rows),
+      signal: AbortSignal.timeout(Math.max(1000, ms)),
     })
     if (!response.ok) {
       const body = typeof response.text === 'function' ? await response.text() : ''
@@ -106,16 +107,19 @@ export function createMarketDataStore({ url, serviceKey, fetchImpl = fetch } = {
   return {
     configured,
     // Lote primeiro; se o banco recusar, grava um a um para isolar o registro com problema.
-    async insertConsensus(rows) {
+    // Com prazo (deadlineMs): o que nao couber no tempo fica em "failed" e e regravado depois.
+    async insertConsensus(rows, { deadlineMs = Infinity } = {}) {
       if (!configured()) throw new Error('Banco em nuvem nao configurado.')
       if (!rows.length) return { sent: 0, failed: [] }
+      const left = () => Math.min(timeoutMs, deadlineMs - now())
       try {
-        await send('invest_track_consensus_snapshot', 'ticker,session_key', 'ignore-duplicates', rows)
+        await send('invest_track_consensus_snapshot', 'ticker,session_key', 'ignore-duplicates', rows, left())
         return { sent: rows.length, failed: [] }
       } catch (batchError) {
         const failed = []
         for (const r of rows) {
-          try { await send('invest_track_consensus_snapshot', 'ticker,session_key', 'ignore-duplicates', [r]) } catch { failed.push(r.ticker) }
+          if (left() < 1000) { failed.push(r.ticker); continue }
+          try { await send('invest_track_consensus_snapshot', 'ticker,session_key', 'ignore-duplicates', [r], left()) } catch { failed.push(r.ticker) }
         }
         if (failed.length === rows.length) throw batchError
         return { sent: rows.length - failed.length, failed }
@@ -126,7 +130,7 @@ export function createMarketDataStore({ url, serviceKey, fetchImpl = fetch } = {
     async upsertAssetMap(rows) {
       if (!configured()) throw new Error('Banco em nuvem nao configurado.')
       if (rows.length > 20000) throw new Error('cadastro grande demais para uma unica transacao')
-      await send('invest_track_asset_map', 'ticker', 'merge-duplicates', rows)
+      await send('invest_track_asset_map', 'ticker', 'merge-duplicates', rows, 25000)
       return rows.length
     },
     async countAssetMap() {

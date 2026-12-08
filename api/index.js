@@ -12,6 +12,7 @@ import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTo
 import { createCloudSnapshotter } from '../server/cloudSnapshot.js'
 import { createMarketDataStore, isMarketDataEnabled, refreshAssetMap } from '../server/marketDataStore.js'
 import { createAssetCatalog, registryInput, searchResult } from '../server/assetCatalog.js'
+import { mapWithDeadline } from '../server/deadline.js'
 import { CLOUD_UNAVAILABLE_MESSAGE, RETIRED_MESSAGE, cloudBlocked, isRetiredRoute, requiresDurableCloud } from '../server/cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
@@ -87,27 +88,19 @@ const CLOUD_PING_TTL_MS = 30000
 // Avaliacao diaria (Vercel Cron, vercel.json). Dados de mercado: as mesmas funcoes das
 // rotas /api/market/*, uma busca por ativo para todas as contas.
 // Recuperacao do consenso: busca direto na fonte (sem o cache da API), 4 em paralelo.
-async function loadAnalystsFresh(tickers) {
-  const out = new Map()
-  const queue = [...tickers]
-  const worker = async () => {
-    while (queue.length) {
-      const t = queue.shift()
-      const entry = {}
-      try {
-        const c = await analystSource.fetchAnalystConsensus(t)
-        if (c.available && !c.stale) {
-          entry.analyst = analystFromApi({ ...c, recommendation: mapRecommendation(c.recommendationRaw, c.distribution) }, t)
-          entry.analystFetchedAt = c.fetchedAt || null
-        } else if (!c.available && !c.error) {
-          entry.analystNoCoverage = true
-        }
-      } catch {}
-      out.set(t, entry)
+// Recoleta do consenso com prazo efetivo: o que nao responder ate timeoutMs fica pendente.
+async function loadAnalystsFresh(tickers, { timeoutMs = 15000 } = {}) {
+  return mapWithDeadline(tickers, async (t) => {
+    const entry = {}
+    const c = await analystSource.fetchAnalystConsensus(t)
+    if (c.available && !c.stale) {
+      entry.analyst = analystFromApi({ ...c, recommendation: mapRecommendation(c.recommendationRaw, c.distribution) }, t)
+      entry.analystFetchedAt = c.fetchedAt || null
+    } else if (!c.available && !c.error) {
+      entry.analystNoCoverage = true
     }
-  }
-  await Promise.all([1, 2, 3, 4].map(worker))
-  return out
+    return entry
+  }, { timeoutMs, workers: 4 })
 }
 
 async function loadMarketForEvaluation(tickers) {

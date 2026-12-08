@@ -8,8 +8,8 @@
 |---|---|---|
 | Migration | `migrations/20261209_f2a_market_data.sql` | Cria `invest_track_asset_map` e `invest_track_consensus_snapshot`, com RLS forçado e sem acesso anon/authenticated. Não altera nenhuma tabela existente. |
 | Rollback | `migrations/20261209_f2a_market_data_rollback.sql` | Remove só esses objetos. |
-| Pré-checagem | `f2a-precheck.sql` | Somente leitura. Esperado: nenhuma linha. |
-| Verificação | `f2a-verify.sql` | Somente leitura. Esperado: `ok = true` em tudo. |
+| Pré-checagem | `f2a-precheck.sql` | Somente leitura, um resultado só. Esperado: nenhuma linha `1-CONFLITO`. |
+| Verificação | `f2a-verify.sql` | Somente leitura, um resultado só (estrutura, permissões efetivas de anon/authenticated/service_role, situação das tabelas). Esperado: `ok = true` em toda linha que tem `ok`. |
 | Cadastro CVM | `server/cvmAssetMap.js`, `server/tickerEvents.js` | Ticker → CNPJ, tipo e situação. Fontes: FCA de 5 anos, cadastro de companhias, informe mensal de FII e eventos curados com fonte. |
 | Uso no app | `server/assetCatalog.js`, `lib/engine.js` (R18) | Busca com tipo correto (ETF ≠ FII). Código encerrado ou sem registro nunca recebe recomendação. A posição nunca é alterada sozinha. |
 | Gravação | `server/marketDataStore.js` | Cadastro: semanal, `/api/cron/asset-map`. Consenso: cada execução da rotina diária, com os dados já baixados. |
@@ -36,12 +36,12 @@
 
 ## Ativação (somente com autorização)
 
-1. SQL Editor: rodar `f2a-precheck.sql` e confirmar que não volta nenhuma linha.
+1. SQL Editor: rodar `f2a-precheck.sql` e confirmar que não há linha `1-CONFLITO` (`2-aviso` = F2A já aplicada antes; reexecutar atualiza). Guardar as linhas `3-situacao`.
 2. Rodar `migrations/20261209_f2a_market_data.sql`.
-3. Rodar `f2a-verify.sql` e confirmar `ok = true` em tudo. A lista "demais tabelas" deve ser igual à de antes.
+3. Rodar `f2a-verify.sql` e confirmar `ok = true` em toda linha com `ok`. As linhas `3-situacao` devem ser iguais às da pré-checagem (fora as duas tabelas novas).
 4. Na Vercel, criar `MARKET_DATA_ENABLED=1` (Production) e publicar.
 5. `vercel crons run /api/cron/asset-map`. Esperado: `lastStatus: ok`, cerca de 1.260 linhas, cerca de 1.050 ativos, 10 ambíguos e 200 inativos (medido com os arquivos reais da CVM em 08/12/2026).
 
 ## Checagem do Bankroll Intelligence
 
-O código do B3 Monitor só referencia tabelas `invest_track_*`. A última consulta de `f2a-verify.sql` lista as demais tabelas com linhas estimadas e exclusões, só para comparar antes e depois.
+O código do B3 Monitor só referencia tabelas `invest_track_*`. As linhas `3-situacao` de `f2a-verify.sql` listam as demais tabelas com linhas estimadas e exclusões, só para comparar antes e depois.

@@ -115,10 +115,78 @@
 | Execução com mudança | ~2 min (download de 30 MB + leitura de ~2 s + envio) |
 | Carga histórica inicial (uma vez) | ~250 MB de download, ~3 a 5 min |
 | Consumo mensal | ~25 a 45 min |
-| Custo | Zero. O repositório é público, e os runners padrão não consomem cota. Se ficar privado, o plano gratuito inclui 2.000 min/mês (~2%). |
+| Custo | Zero. O repositório **já é público** (conta pessoal, conferido em 08/12/2026). A documentação do GitHub diz que runners padrão em repositório público são gratuitos e não consomem a franquia. Se um dia ficar privado, o plano Free inclui US$ 12/mês de computação (~2.000 min Linux a US$ 0,006/min), e o uso estimado é ~2% disso. Sem cartão cadastrado, o excedente é bloqueado, nunca cobrado. Cache do Actions: 10 GB por repositório. Artefatos: 500 MB. A visibilidade não é alterada por causa de custo. |
 | Armazenamento (20 a 60 empresas, 5 anos, ~300 linhas por empresa e ano) | ~5 a 15 MB no Supabase. Os 8 GB do Pro são compartilhados com o Bankroll. |
 | Armazenamento (universo completo, ~650 empresas) | ~150 MB em 5 anos. Não é o ponto de partida. |
 | Vercel | 1 leitura + alguns POSTs por execução, dentro do limite de 4,5 MB por requisição (lotes por empresa) |
+
+### Ativo novo na carteira ou watchlist (coleta histórica)
+
+- **Gatilho:** a lista de interesse traz, por CNPJ, a data em que entrou e se o histórico já foi coletado (`invest_track_f2b_coverage`: CNPJ, primeira vez, histórico até, última coleta).
+- **CNPJ novo ou sem histórico:** o workflow processa os zips de 5 anos de DFP e 2 de ITR para ele, **mesmo sem mudança nos arquivos**. Os zips ficam no cache do Actions, chaveados pelo ETag, e só são baixados de novo se mudaram.
+- **Disparo:** além do horário fixo, o app dispara um `workflow_dispatch` quando surge um CNPJ sem histórico, com no máximo 1 por hora. Assim, um ativo adicionado de manhã tem histórico no mesmo dia.
+- **Enquanto o histórico não chega:** o app mostra "fundamentos em coleta", nunca zero.
+
+### Preparado para todas as empresas da B3 (radar)
+
+- **O recorte é parâmetro, não arquitetura:** lista de interesse (padrão) ou universo inteiro (`F2B_SCOPE=universo`). Tabelas, chaves e validação são as mesmas.
+- **Universo completo:** ~650 empresas, ~150 MB em 5 anos de contas principais. A leitura medida é de ~2 s por arquivo; o gargalo é o envio. Lotes por empresa, com retomada pelo manifesto (cada execução continua de onde parou).
+- **Radar sem custo de banco:** pré-calcular por empresa só as métricas finais, com uma linha por empresa e trimestre (~30 mil linhas, ~5 MB). As contas brutas ficam limitadas à lista de interesse.
+- **Liberação:** só com a sua autorização, depois da validação com a carteira e a watchlist.
+
+### Endpoint de ingestão (validação, limites, auditoria)
+
+- **Autenticação:**
+  - `Authorization: Bearer F2B_INGEST_TOKEN`, comparado em tempo constante;
+  - o token tem no mínimo 32 caracteres e é diferente do `CRON_SECRET`.
+- **Assinatura do lote:** HMAC-SHA256 do corpo com segredo próprio, mais carimbo de tempo com no máximo 5 minutos de diferença. Lote repetido (mesmo id) é ignorado, o que protege contra reenvio e adulteração em trânsito.
+- **Validação de cada documento antes de gravar** (o lote inteiro é recusado se falhar):
+  - CNPJ com dígitos verificadores válidos e presente no cadastro da CVM (F2A);
+  - tipo DFP ou ITR; versão inteira ≥ 1;
+  - `DT_REFER` no fim de um trimestre;
+  - `DT_RECEB` ≥ `DT_REFER` e nunca no futuro;
+  - período de início e fim coerente com o tipo;
+  - escala informada e normalizada;
+  - códigos de conta no formato da CVM;
+  - valores finitos e dentro de limites absolutos;
+  - balanço fechando (ativo = passivo + PL, com tolerância de arredondamento);
+  - URL do documento da CVM e sha256 do arquivo de origem informados.
+- **Prova de origem:** o lote informa o arquivo da CVM (URL, ETag e sha256), e o endpoint confere com o manifesto. Arquivo que o manifesto não conhece não é aceito.
+- **Limites:**
+  - até 4 MB por requisição;
+  - até 200 documentos por lote;
+  - até 60 requisições por hora por token;
+  - acima disso, resposta 429 e registro.
+- **Auditoria:** `invest_track_f2b_ingest_log` (somente inserção) registra cada lote: horário, arquivo, contagens aceitas e recusadas, motivo e id do run do GitHub. O app mostra o resumo na saúde.
+- **No banco:** triggers imutáveis e nenhuma permissão para `anon` ou `authenticated` (como no consenso).
+
+### Versões e avaliações retroativas (sem informação do futuro)
+
+- **Cada documento é uma linha imutável por versão** (CNPJ, tipo, referência, versão), com `published_at = DT_RECEB` e `fetched_at`. Reapresentação vira nova versão, e a anterior permanece.
+- **Consulta "como era em D":** só documentos com `published_at <= D`. Entre eles, vale a maior versão publicada até D. Uma reapresentação publicada depois de D nunca altera a avaliação de D.
+- **Preço e consenso do mesmo instante:** a cotação é a do dia D, e o consenso é o retrato coletado até D (F2A). Nada coletado depois entra.
+- **Testes obrigatórios:** casos reais de reapresentação (versões 2 e 3 do DFP 2025) e um teste que falha se qualquer consulta retroativa ler um documento publicado depois da data avaliada.
+- **Defasagem visível:** o documento de dezembro só existe para o motor a partir da sua publicação (DT_RECEB), não da data de referência.
+
+### Continuidade das rotinas automáticas
+
+- **Painel de saúde único** (já existe para a avaliação diária), com o último sucesso, o atraso e o motivo de cada rotina:
+
+  | Rotina | Prazo |
+  |---|---|
+  | Avaliação diária | 3 horários por pregão |
+  | Cadastro CVM | semanal |
+  | DFP/ITR | dias úteis |
+  | Retrato de consenso | por pregão |
+
+- **Atraso:**
+  - avaliação diária: pregão devido sem execução final;
+  - cadastro: mais de 8 dias;
+  - DFP/ITR: mais de 3 dias úteis;
+  - consenso: lacunas por 2 pregões seguidos.
+- **Cruzamento:** o cron do Vercel confere o GitHub e vice-versa. O workflow lê `/api/health`, e o cron lê o `system:f2b`. Se um parar, o outro registra.
+- **Aviso:** a saúde aparece no app (texto da API) e o GitHub manda e-mail na falha do job. Nada de serviço pago de monitoramento.
+- **60 dias:** perto do limite de inatividade do GitHub, a saúde mostra "agendamento do GitHub pode ser desativado". Um disparo manual reativa.
 
 ## Inteligência de recomendação (paralelo)
 
