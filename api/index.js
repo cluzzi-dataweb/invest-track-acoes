@@ -1,12 +1,13 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase } from '../server/cloudDatabase.js'
 import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
 import { parseChartHistory, parseChartQuote } from '../server/yahooChart.js'
 import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from '../server/decisionHistoryStore.js'
 import { createDecisionRoutes } from '../server/decisionRoutes.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
+import { CLOUD_UNAVAILABLE_MESSAGE, RETIRED_MESSAGE, cloudBlocked, isRetiredRoute, requiresDurableCloud } from '../server/cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
 
@@ -56,7 +57,6 @@ const quoteCache = new Map()
 const historyCache = new Map()
 const analystCache = new Map()
 const top10Cache = new Map()
-const cloudProfileCache = new Map()
 const authUsers = new Map()
 const cloudByUserCache = new Map()
 // Gravacao versionada (compare-and-swap) dos dados do app; ver server/cloudVersioning.js.
@@ -270,14 +270,6 @@ function normalizeAppData(raw) {
     buyAlerts: Array.isArray(raw?.buyAlerts) ? raw.buyAlerts : [],
     sellAlerts: Array.isArray(raw?.sellAlerts) ? raw.sellAlerts : [],
   }
-}
-
-function normalizeProfileId(value) {
-  const input = String(value ?? '').trim()
-  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(input)) {
-    return null
-  }
-  return input
 }
 
 function normalizeTicker(ticker) {
@@ -575,8 +567,20 @@ export default async function handler(req, res) {
   }
 
   try {
+    if (isRetiredRoute(pathname)) {
+      sendJson(res, 410, { error: RETIRED_MESSAGE })
+      return
+    }
+
     if (pathname.startsWith('/api/auth/') && !isAuthAvailable()) {
       sendJson(res, 503, { error: AUTH_UNAVAILABLE_MESSAGE })
+      return
+    }
+
+    // Producao sem banco: contas e dados respondem 503, nunca "salvo" em memoria.
+    if ((pathname.startsWith('/api/auth/') || pathname === '/api/legacy-cloud/data' || pathname === '/api/decisions') &&
+        cloudBlocked(isCloudDatabaseConfigured())) {
+      sendJson(res, 503, { error: CLOUD_UNAVAILABLE_MESSAGE })
       return
     }
 
@@ -656,53 +660,6 @@ export default async function handler(req, res) {
       return
     }
 
-    if (pathname === '/api/cloud/data') {
-      const auth = verifyToken(getBearerToken(req))
-
-      if (!auth) {
-        sendJson(res, 401, { error: 'Nao autenticado.' })
-        return
-      }
-
-      if (req.method === 'GET') {
-        const payload = isCloudDatabaseConfigured()
-          ? await getCloudDataByUserId(auth.userId)
-          : cloudByUserCache.get(auth.userId)
-
-        if (!payload) {
-          sendJson(res, 404, { error: 'Dados de nuvem nao encontrados para este usuario.' })
-          return
-        }
-
-        sendJson(res, 200, payload)
-        return
-      }
-
-      if (req.method === 'PUT') {
-        const normalizedData = normalizeAppData(requestBody?.data ?? EMPTY_APP_DATA)
-        const payload = isCloudDatabaseConfigured()
-          ? {
-              userId: auth.userId,
-              ...(await writeCloudDataByUserId(auth.userId, normalizedData)),
-            }
-          : {
-              userId: auth.userId,
-              data: normalizedData,
-              updatedAt: new Date().toISOString(),
-            }
-
-        if (!isCloudDatabaseConfigured()) {
-          cloudByUserCache.set(auth.userId, payload)
-        }
-
-        sendJson(res, 201, payload)
-        return
-      }
-
-      sendJson(res, 405, { error: 'Metodo nao suportado nesta API.' })
-      return
-    }
-
     // Historico de decisoes (tabela propria). Desligado sem DECISION_HISTORY_ENABLED=1.
     if (pathname === '/api/decisions') {
       const auth = verifyToken(getBearerToken(req))
@@ -752,38 +709,6 @@ export default async function handler(req, res) {
       return
     }
 
-    if (pathname.startsWith('/api/storage/')) {
-      const profileId = normalizeProfileId(pathname.replace('/api/storage/', ''))
-
-      if (!profileId) {
-        sendJson(res, 400, { error: 'Perfil invalido.' })
-        return
-      }
-
-      if (req.method === 'GET') {
-        const payload = cloudProfileCache.get(profileId)
-
-        if (!payload) {
-          sendJson(res, 404, { error: 'Perfil nao encontrado.' })
-          return
-        }
-
-        sendJson(res, 200, payload)
-        return
-      }
-
-      const data = normalizeAppData(requestBody?.data ?? EMPTY_APP_DATA)
-      const payload = {
-        profileId,
-        data,
-        updatedAt: new Date().toISOString(),
-      }
-
-      cloudProfileCache.set(profileId, payload)
-      sendJson(res, 201, payload)
-      return
-    }
-
     if (req.method !== 'GET') {
       sendJson(res, 405, { error: 'Metodo nao suportado nesta API.' })
       return
@@ -803,6 +728,9 @@ export default async function handler(req, res) {
         // "supabase" = dados persistem; "memoria" = dados somem a cada redeploy/cold start.
         cloud: cloudReady ? 'supabase' : 'memoria',
         cloudReachable: cloudPing ? cloudPing.ok : null,
+        // false = dados de conta em memoria (so Preview/testes); producao recusa sem banco.
+        cloudDurable: cloudReady,
+        cloudRequired: requiresDurableCloud(),
         cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
         decisionHistory: isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
         // So indica SE existe segredo proprio (nunca o valor).

@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261208-5";
+const APP_VERSION = "20261208-6";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -17,7 +17,11 @@ const STORAGE_KEYS = {
   dismissedTickers: "b3app_dismissed_tickers",
   portfolioDeletions: "b3app_portfolio_deletions",
   appVersionSeen: "b3app_app_version_seen",
+  // Copia automatica antes de cada versao, por conta (sufixo ::u:<id> ou ::anon).
   upgradeBackup: "b3app_upgrade_backup",
+  // Conta dona dos dados deste navegador e copias guardadas de outras contas (::u:<id>).
+  localOwner: "b3app_local_owner",
+  accountStash: "b3app_account_stash",
   notifyPromptShown: "b3app_notify_prompt_shown",
   legacyCloudAvailable: "b3app_legacy_cloud_available",
   // Historico de decisoes e fila de envio: separados por conta (sufixo ::u:<id> ou ::anon).
@@ -475,6 +479,9 @@ async function fetchApiJson(path, options = {}) {
     try {
       return await fetchJson(`${base}${normalizedPath}`, options);
     } catch (error) {
+      // Resposta HTTP (401/404/409...) e a resposta da API: nao tenta outro endereco
+      // (o seguinte devolveria outra coisa e esconderia o erro real).
+      if (/^\d{3}\b/.test(String(error?.message || ""))) throw error;
       lastError = error;
     }
   }
@@ -746,6 +753,7 @@ async function registerCloudAccount(email, password) {
   state.session.user = payload.user;
   state.session.cloudStatus = "conectada";
   state.session.lastCloudSyncAt = null;
+  claimLocalDataFor(payload.user);
   return payload;
 }
 
@@ -762,6 +770,7 @@ async function loginCloudAccount(email, password) {
   state.session.user = payload.user;
   state.session.cloudStatus = "conectada";
   state.session.lastCloudSyncAt = null;
+  claimLocalDataFor(payload.user);
   return payload;
 }
 
@@ -775,6 +784,7 @@ async function restoreCloudSession() {
     const payload = await authJson("/api/auth/me", { method: "GET" });
     state.session.user = payload.user;
     state.session.cloudStatus = "conectada";
+    claimLocalDataFor(payload.user);
     return true;
   } catch (error) {
     const is401 = String(error?.message || "").startsWith("401");
@@ -803,8 +813,33 @@ function friendlyCloudError(error, fallback = "") {
 // Copia automatica antes de uma versao nova mexer nos dados: o estado local na primeira
 // abertura da versao e a nuvem na primeira leitura. Fica no aparelho e vai junto no
 // "Exportar backup". Uma copia por versao (a mais recente substitui a anterior).
+function localOwner() {
+  return localStorage.getItem(STORAGE_KEYS.localOwner) || null;
+}
+
+function ownerScope() {
+  return localOwner() || "anon";
+}
+
+function upgradeBackupKey(scope = ownerScope()) {
+  return `${STORAGE_KEYS.upgradeBackup}::${scope}`;
+}
+
+function readUpgradeBackup(scope = ownerScope()) {
+  return parseJsonSafe(localStorage.getItem(upgradeBackupKey(scope)) || "null", null);
+}
+
+function moveStoredKey(from, to) {
+  const value = localStorage.getItem(from);
+  if (value === null) return;
+  if (localStorage.getItem(to) === null) localStorage.setItem(to, value);
+  localStorage.removeItem(from);
+}
+
 function snapshotBeforeUpgrade() {
   try {
+    // Copia gravada sem conta (versao 20261208-5): passa para o dono atual dos dados.
+    moveStoredKey(STORAGE_KEYS.upgradeBackup, upgradeBackupKey());
     const seen = localStorage.getItem(STORAGE_KEYS.appVersionSeen);
     if (seen === APP_VERSION) return;
     const backup = {
@@ -815,7 +850,7 @@ function snapshotBeforeUpgrade() {
       cloud: null,
       cloudUpdatedAt: null
     };
-    localStorage.setItem(STORAGE_KEYS.upgradeBackup, JSON.stringify(backup));
+    localStorage.setItem(upgradeBackupKey(), JSON.stringify(backup));
     localStorage.setItem(STORAGE_KEYS.appVersionSeen, APP_VERSION);
   } catch {
     // Sem espaco: a versao nao e marcada como vista e a copia e tentada de novo.
@@ -824,13 +859,134 @@ function snapshotBeforeUpgrade() {
 
 function captureUpgradeCloud(cloudData, updatedAt) {
   try {
-    const backup = parseJsonSafe(localStorage.getItem(STORAGE_KEYS.upgradeBackup) || "null", null);
+    const backup = readUpgradeBackup();
     if (!backup || backup.appVersion !== APP_VERSION || backup.cloud || !cloudData || typeof cloudData !== "object") return;
     backup.cloud = cloudData;
     backup.cloudUpdatedAt = updatedAt ?? null;
-    localStorage.setItem(STORAGE_KEYS.upgradeBackup, JSON.stringify(backup));
+    localStorage.setItem(upgradeBackupKey(), JSON.stringify(backup));
   } catch {
     // Sem espaco: segue sem a copia da nuvem (a nuvem continua la).
+  }
+}
+
+// Esvazia a area de trabalho (carteira, vendas, watchlist, alertas, trailing) sem
+// disparar sincronizacao. Configuracoes ficam (nao sao dados financeiros).
+function clearLocalWorkingData() {
+  state.isApplyingCloudSnapshot = true;
+  try {
+    state.portfolio = [];
+    state.salesHistory = [];
+    state.watchlist = [];
+    state.alerts = [];
+    state.trailingHighs = {};
+    state.trailingMeta = {};
+    state.trailingAudit = [];
+    state.portfolioDeletions = {};
+    state.dismissedTickers = {};
+    savePortfolio();
+    saveSalesHistory();
+    saveWatchlist();
+    saveAlerts();
+    saveTrailingHighs();
+    saveDismissedTickers();
+    savePortfolioDeletions();
+    localStorage.removeItem(STORAGE_KEYS.portfolioLastGood);
+    localStorage.setItem(STORAGE_KEYS.portfolioBackup, "[]");
+  } finally {
+    state.isApplyingCloudSnapshot = false;
+  }
+}
+
+// Guarda os dados atuais como copia SO da conta dona (volta quando ela entrar de novo).
+function stashLocalDataFor(scope) {
+  if (!scope || !localHasData()) return;
+  localStorage.setItem(`${STORAGE_KEYS.accountStash}::${scope}`, JSON.stringify({ at: new Date().toISOString(), data: buildLegacyCloudPayload() }));
+}
+
+function takeStashFor(scope) {
+  const key = `${STORAGE_KEYS.accountStash}::${scope}`;
+  const stash = parseJsonSafe(localStorage.getItem(key) || "null", null);
+  localStorage.removeItem(key);
+  return stash?.data && typeof stash.data === "object" ? stash.data : null;
+}
+
+// Chamado ao entrar/criar conta/restaurar sessao: o navegador passa a guardar os dados
+// desta conta. Dados de outra conta nunca sao enviados, mesclados nem exportados por ela.
+function claimLocalDataFor(user) {
+  const scope = user?.id ? `u:${String(user.id)}` : null;
+  const owner = localOwner();
+  const action = window.Backup?.ownershipAction ? window.Backup.ownershipAction(owner, scope) : (owner === scope ? "keep" : "adopt");
+  if (action === "keep") return;
+  if (action === "isolate") {
+    try {
+      stashLocalDataFor(owner);
+    } catch {
+      // Sem espaco para guardar a copia da outra conta: nao apaga nada e nao entra.
+      clearAuthSession();
+      throw new Error("Este navegador tem dados de outra conta e nao ha espaco para guardar uma copia deles. Entre na outra conta e use \"Sair\" antes.");
+    }
+    clearLocalWorkingData();
+  } else {
+    // Dados sem dono (anonimos ou de antes desta versao) passam a ser desta conta.
+    moveStoredKey(upgradeBackupKey("anon"), upgradeBackupKey(scope));
+  }
+  localStorage.setItem(STORAGE_KEYS.localOwner, scope);
+  const own = takeStashFor(scope);
+  if (own) {
+    const C = window.CloudSync;
+    applyLegacyCloudPayload(localHasData() && C?.mergePayloads ? C.mergePayloads(buildLegacyCloudPayload(), own) : own);
+  }
+}
+
+// Sair: tenta salvar na nuvem, guarda uma copia so desta conta e limpa a area de trabalho.
+async function logoutAndIsolate() {
+  const owner = localOwner();
+  if (state.session.user && state.session.token && localHasData() && state.session.cloudStatus !== "sincronizada") {
+    const saved = await syncLegacyCloudData(false);
+    if (!saved && !window.confirm("Nao foi possivel salvar na nuvem agora. Uma copia fica guardada neste navegador e volta quando voce entrar de novo. Sair mesmo assim?")) {
+      return false;
+    }
+  }
+  if (owner) {
+    try {
+      stashLocalDataFor(owner);
+    } catch {
+      window.alert("Sem espaco para guardar a copia local. Exporte um backup antes de sair.");
+      return false;
+    }
+    clearLocalWorkingData();
+    localStorage.removeItem(STORAGE_KEYS.localOwner);
+  }
+  clearAuthSession();
+  return true;
+}
+
+// Restaura a copia automatica de antes da versao atual (desta conta).
+async function restoreUpgradeBackup() {
+  const backup = readUpgradeBackup();
+  const pick = window.Backup?.pickUpgradeRestore ? window.Backup.pickUpgradeRestore(backup) : null;
+  if (!pick) {
+    window.alert("Nao ha copia automatica com dados para esta conta neste navegador.");
+    return;
+  }
+  const count = Array.isArray(pick.data.portfolio) ? pick.data.portfolio.length : 0;
+  const when = backup.at ? fmtDate(backup.at) : "-";
+  const ok = window.confirm(`Restaurar a copia automatica (${pick.source}) feita em ${when}, antes da versao ${backup.appVersion}? ${count} ativo(s). Itens adicionados depois continuam na carteira.`);
+  if (!ok) return;
+  await restorePayload(pick.data);
+}
+
+// Aplica dados restaurados (arquivo ou copia automatica) e salva na nuvem se houver login.
+async function restorePayload(data) {
+  const restored = window.Backup?.markRestored ? window.Backup.markRestored(data, new Date().toISOString()) : data;
+  // Ativos restaurados ficam mais novos que exclusoes antigas: nao sao removidos de novo.
+  applyLegacyCloudPayload(restored);
+  render();
+  updateStatusLine();
+  if (state.session.user && state.session.token) {
+    await syncLegacyCloudData(true);
+  } else {
+    window.alert("Dados restaurados neste navegador. Entre na sua conta para salvar na nuvem.");
   }
 }
 
@@ -1004,7 +1160,7 @@ function exportPortfolioBackup() {
   const payload = {
     ...buildLegacyCloudPayload(),
     decisionHistory: state.decisionHistory,
-    upgradeBackup: parseJsonSafe(localStorage.getItem(STORAGE_KEYS.upgradeBackup) || "null", null)
+    upgradeBackup: readUpgradeBackup()
   };
   const backup = window.Backup.buildBackup(payload, new Date().toISOString());
   const stamp = new Date().toISOString().slice(0, 10);
@@ -1041,20 +1197,13 @@ async function importPortfolioBackup(file) {
   const confirmed = window.confirm(`Isto vai substituir sua carteira atual por ${count} ativo(s) do backup. Continuar?`);
   if (!confirmed) return;
 
-  applyLegacyCloudPayload(result.data);
   if (Array.isArray(result.data.decisionHistory) && window.DecisionHistory) {
     ensureHistoryScope();
     // Uniao por id: registros sao imutaveis, nada local e substituido.
     state.decisionHistory = window.DecisionHistory.mergeHistories(state.decisionHistory, result.data.decisionHistory, new Set(state.decisionPending));
     saveDecisionHistory();
   }
-  render();
-  updateStatusLine();
-  if (state.session.user && state.session.token) {
-    await syncLegacyCloudData(true);
-  } else {
-    window.alert("Backup restaurado neste navegador. Entre na sua conta para salvar na nuvem.");
-  }
+  await restorePayload(result.data);
 }
 
 function confirmLocalOnlyMerge(localOnly) {
@@ -4278,6 +4427,7 @@ function renderSettingsPanel() {
           <div class="backup-actions" style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn" id="btnExportBackup">Exportar carteira (backup)</button>
             <button type="button" class="btn" id="btnImportBackup">Importar backup</button>
+            ${readUpgradeBackup() ? `<button type="button" class="btn" id="btnRestoreUpgrade" title="Copia feita automaticamente antes da versao atual">Restaurar copia automatica</button>` : ""}
             <input type="file" id="inputImportBackup" accept="application/json,.json" style="display:none" />
           </div>
         </div>
@@ -4658,11 +4808,15 @@ function bindEvents() {
 
     const btnCloudLogout = document.getElementById("btnCloudLogout");
     if (btnCloudLogout) {
-      btnCloudLogout.onclick = () => {
-        clearAuthSession();
+      btnCloudLogout.onclick = async () => {
+        if (!state.session.user && !state.session.token) {
+          window.alert("Nenhuma conta conectada neste navegador.");
+          return;
+        }
+        const done = await logoutAndIsolate();
         render();
         updateStatusLine();
-        window.alert("Sessao encerrada neste navegador.");
+        if (done) window.alert("Sessao encerrada. Os dados da conta sairam deste navegador e voltam quando voce entrar de novo.");
       };
     }
 
@@ -4679,6 +4833,11 @@ function bindEvents() {
     const btnExportBackup = document.getElementById("btnExportBackup");
     if (btnExportBackup) {
       btnExportBackup.onclick = () => exportPortfolioBackup();
+    }
+
+    const btnRestoreUpgrade = document.getElementById("btnRestoreUpgrade");
+    if (btnRestoreUpgrade) {
+      btnRestoreUpgrade.onclick = () => restoreUpgradeBackup();
     }
 
     const btnImportBackup = document.getElementById("btnImportBackup");

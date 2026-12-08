@@ -17,7 +17,8 @@ const decisionHistoryStore = createDecisionHistoryStore({
   table: process.env.SUPABASE_DECISION_TABLE || 'invest_track_decision_history',
 })
 import { isCloudDatabaseConfigured, pingCloudDatabase } from './cloudDatabase.js'
-import { readCloudProfile, readLegacyUserCloudData, readPortfolio, readUserCloudData, writeCloudProfile, writeLegacyUserCloudDataIfVersion, writePortfolio, writeUserCloudData } from './storage.js'
+import { readLegacyUserCloudData, readPortfolio, writeLegacyUserCloudDataIfVersion, writePortfolio } from './storage.js'
+import { RETIRED_MESSAGE } from './cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
 const analystSource = createAnalystSource({ yahooFinance })
@@ -556,6 +557,9 @@ function requireAuth(req, res, next) {
 }
 
 // Sem segredo valido (producao): recusa antes de criar conta ou checar senha.
+// Rotas antigas sem uso pelo app atual (a de perfil nao tinha login): desativadas.
+app.all(/^\/api\/(cloud\/data|storage)(\/.*)?$/, (req, res) => res.status(410).json({ error: RETIRED_MESSAGE }))
+
 app.use('/api/auth', (req, res, next) => (isAuthAvailable() ? next() : res.status(503).json({ error: AUTH_UNAVAILABLE_MESSAGE })))
 
 app.post('/api/auth/register', async (req, res) => {
@@ -578,29 +582,6 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   return res.json({ user: req.auth })
-})
-
-app.get('/api/cloud/data', requireAuth, async (req, res) => {
-  try {
-    const payload = await readUserCloudData(req.auth.userId)
-
-    if (!payload) {
-      return res.status(404).json({ error: 'Dados de nuvem nao encontrados para este usuario.' })
-    }
-
-    return res.json(payload)
-  } catch (error) {
-    return res.status(500).json({ error: error.message })
-  }
-})
-
-app.put('/api/cloud/data', requireAuth, async (req, res) => {
-  try {
-    const saved = await writeUserCloudData(req.auth.userId, req.body?.data)
-    return res.status(201).json(saved)
-  } catch (error) {
-    return res.status(400).json({ error: error.message })
-  }
 })
 
 // Historico de decisoes: mesma logica da Vercel (server/decisionRoutes.js).
@@ -637,29 +618,6 @@ const handleLegacyCloudPut = createVersionedCloudPut({
 app.put('/api/legacy-cloud/data', requireAuth, async (req, res) => {
   const out = await handleLegacyCloudPut({ userId: req.auth.userId, body: req.body })
   return res.status(out.status).json(out.body)
-})
-
-app.get('/api/storage/:profileId', async (req, res) => {
-  try {
-    const payload = await readCloudProfile(req.params.profileId)
-
-    if (!payload) {
-      return res.status(404).json({ error: 'Perfil nao encontrado.' })
-    }
-
-    return res.json(payload)
-  } catch (error) {
-    return res.status(500).json({ error: error.message })
-  }
-})
-
-app.put('/api/storage/:profileId', async (req, res) => {
-  try {
-    const saved = await writeCloudProfile(req.params.profileId, req.body?.data)
-    return res.status(201).json(saved)
-  } catch (error) {
-    return res.status(400).json({ error: error.message })
-  }
 })
 
 app.get('/api/market/search', async (req, res) => {

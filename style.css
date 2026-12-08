@@ -1159,7 +1159,7 @@ body {
 }
 
 .kpi {
-  padding: 2px 24px;
+  padding: 2px clamp(12px, 1.4vw, 24px);
   border-left: 1px solid var(--border);
   min-width: 0;
 }
@@ -1179,7 +1179,8 @@ body {
 
 .kpi .card-value {
   margin-top: 8px;
-  font-size: 1.55rem;
+  /* Cabe em 6 colunas de 1180 a 1920 px sem cortar "R$ 1.234.567,89". */
+  font-size: clamp(1.05rem, 1.3vw, 1.55rem);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
