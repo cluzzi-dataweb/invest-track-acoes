@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261208-6";
+const APP_VERSION = "20261208-7";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
