@@ -5,5 +5,7 @@
 -- Nao toca em nenhuma outra tabela.
 
 drop trigger if exists invest_track_decision_history_immutable on public.invest_track_decision_history;
+drop trigger if exists invest_track_decision_history_no_delete on public.invest_track_decision_history;
+drop trigger if exists invest_track_decision_history_no_truncate on public.invest_track_decision_history;
 drop function if exists public.invest_track_decision_history_immutable();
 drop table if exists public.invest_track_decision_history;
