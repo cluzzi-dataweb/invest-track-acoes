@@ -49,7 +49,7 @@ revoke all on table public.invest_track_decision_history from anon, authenticate
 -- - UPDATE: a linha inteira e imutavel, exceto "outcome" (avaliacao futura 7/30/90/180 dias).
 -- - DELETE e TRUNCATE: bloqueados. Manutencao autorizada libera so na propria transacao com
 --   set local invest_track.allow_history_delete = 'on';
---   (a API do app nao tem como enviar essa liberacao). DROP TABLE do rollback nao e afetado.
+--   (a API do app nao tem como enviar essa liberacao). O rollback (remocao da tabela) nao e afetado.
 create or replace function public.invest_track_decision_history_immutable()
 returns trigger language plpgsql set search_path = '' as $$
 begin
