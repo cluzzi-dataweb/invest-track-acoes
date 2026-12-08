@@ -93,3 +93,13 @@ test('mergePayloads tolerates missing/invalid payloads', () => {
   assert.deepEqual(m.portfolio, [])
   assert.deepEqual(m.trailingHighs, {})
 })
+
+test('maxima do trailing e sua validacao vem do mesmo lado (decisao igual entre dispositivos)', () => {
+  const local = { trailingHighs: { VALE3: 70, WEGE3: 50 }, trailingMeta: { VALE3: { status: 'manual', value: 70 }, WEGE3: { status: 'verified', value: 50 } }, trailingAudit: [{ id: 'l1' }] }
+  const cloud = { trailingHighs: { VALE3: 82.74 }, trailingMeta: { VALE3: { status: 'manual', value: 82.74 } }, trailingAudit: [{ id: 'c1' }] }
+  const merged = mergePayloads(local, cloud)
+  assert.equal(merged.trailingHighs.VALE3, 82.74)
+  assert.equal(merged.trailingMeta.VALE3.value, 82.74)
+  assert.equal(merged.trailingMeta.WEGE3.value, 50)
+  assert.deepEqual(merged.trailingAudit.map((a) => a.id).sort(), ['c1', 'l1'])
+})

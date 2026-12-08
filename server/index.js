@@ -4,9 +4,20 @@ import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
 import YahooFinance from 'yahoo-finance2'
 import { loginUser, registerUser, verifyToken } from './auth.js'
+import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable } from './authSecret.js'
 import { createAnalystSource } from './analystSource.js'
+import { parseChartHistory, parseChartQuote } from './yahooChart.js'
+import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from './decisionHistoryStore.js'
+import { createDecisionRoutes } from './decisionRoutes.js'
+import { createVersionedCloudPut } from './cloudVersioning.js'
+
+const decisionHistoryStore = createDecisionHistoryStore({
+  url: process.env.SUPABASE_URL,
+  serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+  table: process.env.SUPABASE_DECISION_TABLE || 'invest_track_decision_history',
+})
 import { isCloudDatabaseConfigured, pingCloudDatabase } from './cloudDatabase.js'
-import { readCloudProfile, readLegacyUserCloudData, readPortfolio, readUserCloudData, writeCloudProfile, writeLegacyUserCloudData, writePortfolio, writeUserCloudData } from './storage.js'
+import { readCloudProfile, readLegacyUserCloudData, readPortfolio, readUserCloudData, writeCloudProfile, writeLegacyUserCloudDataIfVersion, writePortfolio, writeUserCloudData } from './storage.js'
 
 const yahooFinance = new YahooFinance()
 const analystSource = createAnalystSource({ yahooFinance })
@@ -153,31 +164,12 @@ async function getHistoricalDataByTicker(ticker, range = '6mo', interval = '1d')
   const safeRange = clampRange(range)
   const safeInterval = clampInterval(interval)
   const symbol = toYahooSymbol(ticker)
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}`
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}&events=split`
 
   const payload = await fetchJsonWithTimeout(url)
-  const result = payload?.chart?.result?.[0]
-
-  if (!result) {
-    return []
-  }
-
-  const timestamps = Array.isArray(result.timestamp) ? result.timestamp : []
-  const quote = result?.indicators?.quote?.[0] ?? {}
-  const closes = Array.isArray(quote.close) ? quote.close : []
-  const volumes = Array.isArray(quote.volume) ? quote.volume : []
-
-  const points = timestamps
-    .map((unix, index) => ({
-      date: new Date(unix * 1000).toISOString(),
-      close: Number(closes[index] ?? NaN),
-      volume: Number(volumes[index] ?? 0),
-    }))
-    .filter((point) => Number.isFinite(point.close))
-
-  setCacheValue(historyCache, cacheKey, points, HISTORY_CACHE_TTL_MS)
-
-  return points
+  const value = parseChartHistory(payload?.chart?.result?.[0])
+  setCacheValue(historyCache, cacheKey, value, HISTORY_CACHE_TTL_MS)
+  return value
 }
 
 function mapRecommendation(value, trend) {
@@ -239,6 +231,8 @@ async function getAnalystConsensusByTicker(ticker) {
     analystsCount: consensus.analystsCount,
     available: consensus.available,
     stale: consensus.stale,
+    fetchedAt: consensus.fetchedAt ?? null,
+    source: 'yahoo',
   }
 
   if (data.available && !consensus.stale) {
@@ -342,34 +336,7 @@ async function getQuotesByTickers(tickers) {
         const symbol = toYahooSymbol(ticker)
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m`
         const payload = await fetchJsonWithTimeout(url)
-        const result = payload?.chart?.result?.[0]
-        const meta = result?.meta ?? {}
-        const closes = Array.isArray(result?.indicators?.quote?.[0]?.close)
-          ? result.indicators.quote[0].close
-          : []
-        const lastClose = closes.length > 0
-          ? Number(closes[closes.length - 1] ?? NaN)
-          : NaN
-        const marketPrice = Number.isFinite(Number(meta?.regularMarketPrice)) && Number(meta?.regularMarketPrice) > 0
-          ? Number(meta.regularMarketPrice)
-          : Number.isFinite(Number(meta?.previousClose)) && Number(meta?.previousClose) > 0
-            ? Number(meta.previousClose)
-            : lastClose
-
-        if (!Number.isFinite(marketPrice) || marketPrice <= 0) {
-          return null
-        }
-
-        return {
-          ticker,
-          name: String(meta?.longName ?? meta?.shortName ?? ticker),
-          currency: String(meta?.currency ?? 'BRL'),
-          regularMarketPrice: marketPrice,
-          regularMarketChangePercent: Number(meta?.regularMarketChangePercent ?? 0),
-          regularMarketTime: Number.isFinite(Number(meta?.regularMarketTime))
-            ? new Date(Number(meta.regularMarketTime) * 1000).toISOString()
-            : null,
-        }
+        return parseChartQuote(ticker, payload?.chart?.result?.[0])
       } catch {
         return null
       }
@@ -387,6 +354,7 @@ async function getQuotesByTickers(tickers) {
         regularMarketPrice: Number(item.regularMarketPrice ?? NaN),
         regularMarketChangePercent: Number(item.regularMarketChangePercent ?? 0),
         regularMarketTime: item.regularMarketTime ? item.regularMarketTime.toISOString() : null,
+        priceKind: 'last-trade',
       }))
 
       const validQuotes = rawQuotes.filter((quote) => Number.isFinite(quote.regularMarketPrice) && quote.regularMarketPrice > 0)
@@ -557,6 +525,11 @@ app.get('/api/health', async (_req, res) => {
     cloud: cloudReady ? 'supabase' : 'arquivo',
     cloudReachable: cloudPing ? cloudPing.ok : null,
     cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
+    decisionHistory: isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
+    // So indica SE existe segredo proprio (nunca o valor).
+    authAvailable: isAuthAvailable(),
+    authSecretConfigured: isAuthSecretConfigured(),
+    authSecretStrong: assessTokenSecret().strong,
   })
 })
 
@@ -581,6 +554,9 @@ function requireAuth(req, res, next) {
   req.auth = payload
   return next()
 }
+
+// Sem segredo valido (producao): recusa antes de criar conta ou checar senha.
+app.use('/api/auth', (req, res, next) => (isAuthAvailable() ? next() : res.status(503).json({ error: AUTH_UNAVAILABLE_MESSAGE })))
 
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -627,6 +603,18 @@ app.put('/api/cloud/data', requireAuth, async (req, res) => {
   }
 })
 
+// Historico de decisoes: mesma logica da Vercel (server/decisionRoutes.js).
+const handleDecisions = createDecisionRoutes({
+  store: decisionHistoryStore,
+  isEnabled: () => isDecisionHistoryEnabled(),
+  log: (scope, message) => console.error(`[${scope}]`, message),
+})
+
+app.all('/api/decisions', requireAuth, async (req, res) => {
+  const out = await handleDecisions({ method: req.method, userId: req.auth.userId, query: req.query, body: req.body })
+  return res.status(out.status).json(out.body)
+})
+
 app.get('/api/legacy-cloud/data', requireAuth, async (req, res) => {
   try {
     const payload = await readLegacyUserCloudData(req.auth.userId)
@@ -641,13 +629,14 @@ app.get('/api/legacy-cloud/data', requireAuth, async (req, res) => {
   }
 })
 
+const handleLegacyCloudPut = createVersionedCloudPut({
+  writeIfVersion: writeLegacyUserCloudDataIfVersion,
+  log: (error) => console.error('[legacy-cloud]', error?.message || error),
+})
+
 app.put('/api/legacy-cloud/data', requireAuth, async (req, res) => {
-  try {
-    const saved = await writeLegacyUserCloudData(req.auth.userId, req.body?.data)
-    return res.status(201).json(saved)
-  } catch (error) {
-    return res.status(400).json({ error: error.message })
-  }
+  const out = await handleLegacyCloudPut({ userId: req.auth.userId, body: req.body })
+  return res.status(out.status).json(out.body)
 })
 
 app.get('/api/storage/:profileId', async (req, res) => {
@@ -749,8 +738,10 @@ app.get('/api/market/history/:ticker', async (req, res) => {
   }
 
   try {
-    const prices = await getHistoricalDataByTicker(ticker, range, interval)
-    return res.json({ ticker, range: clampRange(range), interval: clampInterval(interval), prices })
+    const history = await getHistoricalDataByTicker(ticker, range, interval)
+    const prices = Array.isArray(history) ? history : history.points
+    const splits = Array.isArray(history) ? [] : history.splits
+    return res.json({ ticker, range: clampRange(range), interval: clampInterval(interval), prices, splits })
   } catch (error) {
     return res.status(502).json({ error: error.message })
   }

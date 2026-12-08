@@ -73,3 +73,17 @@ test('an unavailable success does not populate last-good', async () => {
   const second = await src.fetchAnalystConsensus('SUZB3')
   assert.equal(second.available, false)
 })
+
+// F0: campos nulos do Yahoo nao podem virar alvo R$ 0 nem "dado disponivel".
+test('REGRESSAO: alvos nulos ficam ausentes (NaN) e sem dados = indisponivel', async () => {
+  const nullSummary = {
+    financialData: { targetMeanPrice: null, targetLowPrice: null, targetHighPrice: null, numberOfAnalystOpinions: null, recommendationKey: null },
+    recommendationTrend: { trend: [] },
+  }
+  const src = createAnalystSource({ yahooFinance: fakeYahoo([nullSummary]), retries: 1, retryDelayMs: 0 })
+  const r = await src.fetchAnalystConsensus('XPTO3')
+  assert.ok(Number.isNaN(r.targetMean), `targetMean ${r.targetMean}`)
+  assert.ok(Number.isNaN(r.targetLow))
+  assert.equal(r.analystsCount, 0)
+  assert.equal(r.available, false)
+})

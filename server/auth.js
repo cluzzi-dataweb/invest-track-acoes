@@ -1,9 +1,9 @@
 import crypto from 'node:crypto'
 import { createCloudUser, getCloudUserByEmail, isCloudDatabaseConfigured } from './cloudDatabase.js'
 import { readUsers, writeUsers } from './storage.js'
+import { AUTH_UNAVAILABLE_MESSAGE, resolveTokenSecret } from './authSecret.js'
 
 const TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
-const TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET ?? 'invest-track-dev-secret'
 
 function normalizeEmail(input) {
   return String(input ?? '').trim().toLowerCase()
@@ -43,8 +43,17 @@ function fromBase64Url(data) {
   return Buffer.from(data, 'base64url').toString('utf-8')
 }
 
-function sign(payloadEncoded) {
-  return crypto.createHmac('sha256', TOKEN_SECRET).update(payloadEncoded).digest('base64url')
+export class AuthUnavailableError extends Error {
+  constructor() {
+    super(AUTH_UNAVAILABLE_MESSAGE)
+    this.code = 'AUTH_UNAVAILABLE'
+  }
+}
+
+// Lido a cada uso: sem segredo valido em producao, nada e assinado nem aceito.
+function sign(payloadEncoded, secret = resolveTokenSecret()) {
+  if (!secret) throw new AuthUnavailableError()
+  return crypto.createHmac('sha256', secret).update(payloadEncoded).digest('base64url')
 }
 
 function createToken(payload) {
@@ -66,7 +75,9 @@ export function verifyToken(tokenInput) {
     return null
   }
 
-  const expectedSignature = sign(payloadEncoded)
+  const secret = resolveTokenSecret()
+  if (!secret) return null
+  const expectedSignature = sign(payloadEncoded, secret)
 
   if (signature.length !== expectedSignature.length) {
     return null

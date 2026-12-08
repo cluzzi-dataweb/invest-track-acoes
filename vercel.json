@@ -28,6 +28,38 @@
     {
       "src": "lib/cloudSync.js",
       "use": "@vercel/static"
+    },
+    {
+      "src": "lib/marketData.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/signals.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/alerts.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/b3Calendar.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/trailing.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/concentration.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/engine.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "lib/decisionHistory.js",
+      "use": "@vercel/static"
     }
   ],
   "routes": [

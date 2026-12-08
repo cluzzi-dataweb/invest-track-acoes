@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { getCloudDataByUserId, isCloudDatabaseConfigured, writeCloudDataByUserId } from './cloudDatabase.js'
+import { getCloudDataByUserId, getCloudWriteConfig, isCloudDatabaseConfigured, writeCloudDataByUserId } from './cloudDatabase.js'
+import { createVersionedLocalWriter, createVersionedSupabaseWriter } from './cloudVersioning.js'
 
 const DATA_DIR = path.resolve(process.cwd(), 'server', 'data')
 const PORTFOLIO_FILE = path.join(DATA_DIR, 'portfolio.json')
@@ -255,6 +256,24 @@ export async function readLegacyUserCloudData(userIdInput) {
   } catch {
     return null
   }
+}
+
+// Gravacao versionada (compare-and-swap); ver server/cloudVersioning.js.
+let legacyLocalWriter = null
+export async function writeLegacyUserCloudDataIfVersion(userIdInput, dataInput, baseUpdatedAt) {
+  const userId = String(userIdInput ?? '').trim()
+  if (!userId) throw new Error('Usuario invalido para armazenamento legado em nuvem.')
+  if (isCloudDatabaseConfigured()) {
+    return createVersionedSupabaseWriter(getCloudWriteConfig())(`legacy:${userId}`, dataInput, baseUpdatedAt)
+  }
+  legacyLocalWriter = legacyLocalWriter || createVersionedLocalWriter({
+    read: (uid) => readLegacyUserCloudData(uid),
+    write: async (uid, { data, updatedAt }) => {
+      await ensureLegacyUsersCloudDir()
+      await fs.writeFile(getLegacyUserCloudPath(uid), JSON.stringify({ userId: uid, data, updatedAt }, null, 2), 'utf-8')
+    },
+  })
+  return legacyLocalWriter(userId, dataInput, baseUpdatedAt)
 }
 
 export async function writeLegacyUserCloudData(userIdInput, dataInput) {

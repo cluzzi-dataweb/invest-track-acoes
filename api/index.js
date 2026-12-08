@@ -1,11 +1,27 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
+import { parseChartHistory, parseChartQuote } from '../server/yahooChart.js'
+import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from '../server/decisionHistoryStore.js'
+import { createDecisionRoutes } from '../server/decisionRoutes.js'
+import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
 
 const yahooFinance = new YahooFinance()
 
 const analystSource = createAnalystSource({ yahooFinance })
+const decisionHistoryStore = createDecisionHistoryStore({
+  url: process.env.SUPABASE_URL,
+  serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+  table: process.env.SUPABASE_DECISION_TABLE || 'invest_track_decision_history',
+})
+// Historico de decisoes: mesma logica do backend local (server/decisionRoutes.js).
+const handleDecisions = createDecisionRoutes({
+  store: decisionHistoryStore,
+  isEnabled: () => isDecisionHistoryEnabled(),
+  log: (scope, message) => console.error(`[${scope}]`, message),
+})
 
 const YAHOO_HTTP_TIMEOUT_MS = Number(process.env.YAHOO_HTTP_TIMEOUT_MS ?? 10000)
 const QUOTE_CACHE_TTL_MS = Number(process.env.QUOTE_CACHE_TTL_MS ?? 15000)
@@ -43,10 +59,20 @@ const top10Cache = new Map()
 const cloudProfileCache = new Map()
 const authUsers = new Map()
 const cloudByUserCache = new Map()
+// Gravacao versionada (compare-and-swap) dos dados do app; ver server/cloudVersioning.js.
+const handleLegacyCloudPut = createVersionedCloudPut({
+  keyFor: (uid) => `legacy:${uid}`,
+  writeIfVersion: isCloudDatabaseConfigured()
+    ? createVersionedSupabaseWriter(getCloudWriteConfig())
+    : createVersionedLocalWriter({
+        read: async (key) => cloudByUserCache.get(key) ?? null,
+        write: async (key, value) => { cloudByUserCache.set(key, { userId: key, ...value }) },
+      }),
+  log: (error) => console.error('[legacy-cloud]', error?.message || error),
+})
 const CLOUD_PING_TTL_MS = 30000
 let cloudPingCache = { at: 0, result: null }
 const AUTH_TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
-const AUTH_TOKEN_SECRET = process.env.AUTH_TOKEN_SECRET ?? 'invest-track-dev-secret'
 
 const EMPTY_APP_DATA = {
   favorites: [],
@@ -146,8 +172,10 @@ function fromBase64Url(data) {
   return Buffer.from(data, 'base64url').toString('utf-8')
 }
 
-function sign(payloadEncoded) {
-  return crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(payloadEncoded).digest('base64url')
+// Sem segredo valido em producao nao ha assinatura (as rotas de login respondem 503 antes).
+function sign(payloadEncoded, secret = resolveTokenSecret()) {
+  if (!secret) throw new Error(AUTH_UNAVAILABLE_MESSAGE)
+  return crypto.createHmac('sha256', secret).update(payloadEncoded).digest('base64url')
 }
 
 function createToken(user) {
@@ -173,7 +201,9 @@ function verifyToken(tokenInput) {
     return null
   }
 
-  const expectedSignature = sign(payloadEncoded)
+  const secret = resolveTokenSecret()
+  if (!secret) return null
+  const expectedSignature = sign(payloadEncoded, secret)
 
   if (signature.length !== expectedSignature.length) {
     return null
@@ -373,34 +403,7 @@ async function getQuotesByTickers(tickers, options = {}) {
         const symbol = toYahooSymbol(ticker)
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m`
         const payload = await fetchJsonWithTimeout(url)
-        const result = payload?.chart?.result?.[0]
-        const meta = result?.meta ?? {}
-        const closes = Array.isArray(result?.indicators?.quote?.[0]?.close)
-          ? result.indicators.quote[0].close
-          : []
-        const lastClose = closes.length > 0
-          ? Number(closes[closes.length - 1] ?? NaN)
-          : NaN
-        const marketPrice = Number.isFinite(Number(meta?.regularMarketPrice)) && Number(meta?.regularMarketPrice) > 0
-          ? Number(meta.regularMarketPrice)
-          : Number.isFinite(Number(meta?.previousClose)) && Number(meta?.previousClose) > 0
-            ? Number(meta.previousClose)
-            : lastClose
-
-        if (!Number.isFinite(marketPrice) || marketPrice <= 0) {
-          return null
-        }
-
-        return {
-          ticker,
-          name: String(meta?.longName ?? meta?.shortName ?? ticker),
-          currency: String(meta?.currency ?? 'BRL'),
-          regularMarketPrice: marketPrice,
-          regularMarketChangePercent: Number(meta?.regularMarketChangePercent ?? 0),
-          regularMarketTime: Number.isFinite(Number(meta?.regularMarketTime))
-            ? new Date(Number(meta.regularMarketTime) * 1000).toISOString()
-            : null,
-        }
+        return parseChartQuote(ticker, payload?.chart?.result?.[0])
       } catch {
         return null
       }
@@ -418,6 +421,7 @@ async function getQuotesByTickers(tickers, options = {}) {
         regularMarketPrice: Number(item.regularMarketPrice ?? NaN),
         regularMarketChangePercent: Number(item.regularMarketChangePercent ?? 0),
         regularMarketTime: item.regularMarketTime ? item.regularMarketTime.toISOString() : null,
+        priceKind: 'last-trade',
       }))
 
       const validQuotes = rawQuotes.filter((quote) => Number.isFinite(quote.regularMarketPrice) && quote.regularMarketPrice > 0)
@@ -455,30 +459,12 @@ async function getHistoricalDataByTicker(ticker, range = '6mo', interval = '1d')
   }
 
   const symbol = toYahooSymbol(ticker)
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}`
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}&events=split`
 
   const payload = await fetchJsonWithTimeout(url)
-  const result = payload?.chart?.result?.[0]
-
-  if (!result) {
-    return []
-  }
-
-  const timestamps = Array.isArray(result.timestamp) ? result.timestamp : []
-  const quote = result?.indicators?.quote?.[0] ?? {}
-  const closes = Array.isArray(quote.close) ? quote.close : []
-  const volumes = Array.isArray(quote.volume) ? quote.volume : []
-
-  const points = timestamps
-    .map((unix, index) => ({
-      date: new Date(unix * 1000).toISOString(),
-      close: Number(closes[index] ?? NaN),
-      volume: Number(volumes[index] ?? 0),
-    }))
-    .filter((point) => Number.isFinite(point.close))
-
-  setCacheValue(historyCache, cacheKey, points, HISTORY_CACHE_TTL_MS)
-  return points
+  const value = parseChartHistory(payload?.chart?.result?.[0])
+  setCacheValue(historyCache, cacheKey, value, HISTORY_CACHE_TTL_MS)
+  return value
 }
 
 async function getAnalystConsensusByTicker(ticker) {
@@ -502,6 +488,8 @@ async function getAnalystConsensusByTicker(ticker) {
     analystsCount: consensus.analystsCount,
     available: consensus.available,
     stale: consensus.stale,
+    fetchedAt: consensus.fetchedAt ?? null,
+    source: 'yahoo',
   }
 
   if (data.available && !consensus.stale) {
@@ -587,6 +575,11 @@ export default async function handler(req, res) {
   }
 
   try {
+    if (pathname.startsWith('/api/auth/') && !isAuthAvailable()) {
+      sendJson(res, 503, { error: AUTH_UNAVAILABLE_MESSAGE })
+      return
+    }
+
     if (pathname === '/api/auth/register' && req.method === 'POST') {
       const email = normalizeEmail(requestBody?.email)
       const password = String(requestBody?.password ?? '')
@@ -710,6 +703,23 @@ export default async function handler(req, res) {
       return
     }
 
+    // Historico de decisoes (tabela propria). Desligado sem DECISION_HISTORY_ENABLED=1.
+    if (pathname === '/api/decisions') {
+      const auth = verifyToken(getBearerToken(req))
+      if (!auth) {
+        sendJson(res, 401, { error: 'Nao autenticado.' })
+        return
+      }
+      const out = await handleDecisions({
+        method: req.method,
+        userId: auth.userId,
+        query: Object.fromEntries(url.searchParams),
+        body: requestBody,
+      })
+      sendJson(res, out.status, out.body)
+      return
+    }
+
     if (pathname === '/api/legacy-cloud/data') {
       const auth = verifyToken(getBearerToken(req))
 
@@ -733,22 +743,8 @@ export default async function handler(req, res) {
       }
 
       if (req.method === 'PUT') {
-        const payload = isCloudDatabaseConfigured()
-          ? {
-              userId: auth.userId,
-              ...(await writeCloudDataByUserId(`legacy:${auth.userId}`, requestBody?.data ?? {})),
-            }
-          : {
-              userId: auth.userId,
-              data: requestBody?.data ?? {},
-              updatedAt: new Date().toISOString(),
-            }
-
-        if (!isCloudDatabaseConfigured()) {
-          cloudByUserCache.set(`legacy:${auth.userId}`, payload)
-        }
-
-        sendJson(res, 201, payload)
+        const out = await handleLegacyCloudPut({ userId: auth.userId, body: requestBody })
+        sendJson(res, out.status, out.body)
         return
       }
 
@@ -808,6 +804,11 @@ export default async function handler(req, res) {
         cloud: cloudReady ? 'supabase' : 'memoria',
         cloudReachable: cloudPing ? cloudPing.ok : null,
         cloudError: cloudPing && !cloudPing.ok ? cloudPing.error : null,
+        decisionHistory: isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
+        // So indica SE existe segredo proprio (nunca o valor).
+        authAvailable: isAuthAvailable(),
+        authSecretConfigured: isAuthSecretConfigured(),
+        authSecretStrong: assessTokenSecret().strong,
         cloudDetails: {
           hasUrl: Boolean(String(process.env.SUPABASE_URL ?? '').trim()),
           hasServiceKey: Boolean(String(process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()),
@@ -894,8 +895,10 @@ export default async function handler(req, res) {
         return
       }
 
-      const prices = await getHistoricalDataByTicker(ticker, range, interval)
-      sendJson(res, 200, { ticker, range: clampRange(range), interval: clampInterval(interval), prices })
+      const history = await getHistoricalDataByTicker(ticker, range, interval)
+      const prices = Array.isArray(history) ? history : history.points
+      const splits = Array.isArray(history) ? [] : history.splits
+      sendJson(res, 200, { ticker, range: clampRange(range), interval: clampInterval(interval), prices, splits })
       return
     }
 
