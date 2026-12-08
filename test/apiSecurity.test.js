@@ -84,6 +84,7 @@ test('producao sem banco recusa contas e dados (nada fica so na memoria)', async
     const h = await call('GET', '/api/health')
     assert.equal(h.body.cloudDurable, false)
     assert.equal(h.body.cloudRequired, true)
+    assert.deepEqual(h.body.marketData, { enabled: false }, 'F2A desligada sem MARKET_DATA_ENABLED')
   } finally {
     delete process.env.VERCEL_ENV
   }

@@ -189,11 +189,27 @@ async function dailyEvalSummary() {
   if (Date.now() - dailyEvalStatusCache.at > DAILY_EVAL_STATUS_TTL_MS) {
     let s = null
     try { s = (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null } catch {}
-    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, lastFinalSession: s.lastFinalSession ?? null, recorded: s.recorded, duplicates: s.duplicates ?? null, sessionRecorded: s.sessionRecorded ?? null, historyRows: s.historyRows ?? null, historyEstimatedMb: s.historyEstimatedMb ?? null, accounts: s.accounts, accountsSkipped: s.accountsSkipped ?? null, accountsRemaining: s.accountsRemaining ?? null, tickers: s.tickers, durationMs: s.durationMs ?? null, budgetUsedPct: s.budgetUsedPct ?? null, consensusRecorded: s.consensusRecorded ?? null, errors: (s.errors || []).length } }
+    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, lastFinalSession: s.lastFinalSession ?? null, recorded: s.recorded, duplicates: s.duplicates ?? null, sessionRecorded: s.sessionRecorded ?? null, historyRows: s.historyRows ?? null, historyEstimatedMb: s.historyEstimatedMb ?? null, accounts: s.accounts, accountsSkipped: s.accountsSkipped ?? null, accountsRemaining: s.accountsRemaining ?? null, tickers: s.tickers, durationMs: s.durationMs ?? null, budgetUsedPct: s.budgetUsedPct ?? null, consensusRecorded: s.consensusRecorded ?? null, consensusMissing: s.consensusMissing ?? null, consensusRetried: s.consensusRetried ?? null, consensusError: s.consensusError ? true : null, errors: (s.errors || []).length } }
   }
   const v = dailyEvalStatusCache.value
   // Saude recalculada a cada pedido (o tempo passa mesmo sem nova execucao).
   return v && { ...v, health: dailyEvalHealth(v, Date.now()) }
+}
+// F2A na saude: flag, ultima carga do cadastro e se o app consegue usa-lo (uma leitura, cacheada).
+const ASSET_MAP_STALE_MS = 8 * 86400000
+let assetMapStatusCache = { at: 0, value: null }
+async function marketDataSummary() {
+  const enabled = isMarketDataEnabled() && marketDataStore.configured()
+  if (!enabled) return { enabled: false }
+  if (Date.now() - assetMapStatusCache.at > DAILY_EVAL_STATUS_TTL_MS) {
+    let s = null
+    try { s = (await getCloudDataByUserId(ASSET_MAP_STATUS_KEY))?.data || null } catch {}
+    assetMapStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt ?? null, lastStatus: s.lastStatus ?? null, rows: s.rows ?? null, equityActive: s.equityActive ?? null, fiiActive: s.fiiActive ?? null, ambiguous: s.ambiguous ?? null, inactive: s.inactive ?? null, error: s.error ? true : null } }
+  }
+  const a = assetMapStatusCache.value
+  const age = a?.lastRunAt ? Date.now() - Date.parse(a.lastRunAt) : null
+  const health = !a ? 'nunca-executado' : a.lastStatus !== 'ok' ? 'erro' : age > ASSET_MAP_STALE_MS ? 'atrasado' : 'ok'
+  return { enabled: true, assetMap: a && { ...a, health } }
 }
 let cloudPingCache = { at: 0, result: null }
 const AUTH_TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
@@ -816,6 +832,7 @@ export default async function handler(req, res) {
         status = { lastRunAt: startedAt, lastStatus: 'erro', error: String(error?.message || error).slice(0, 200) }
       }
       await writeCloudDataByUserId(ASSET_MAP_STATUS_KEY, status).catch((error) => console.error('[asset-map]', error?.message || error))
+      assetMapStatusCache = { at: 0, value: null }
       sendJson(res, status.lastStatus === 'ok' ? 200 : 500, status)
       return
     }
@@ -896,6 +913,8 @@ export default async function handler(req, res) {
         decisionHistory: isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
         // Ultima avaliacao automatica (app fechado): quando, resultado e falhas (contagem).
         dailyEval: await dailyEvalSummary(),
+        // F2A: cadastro CVM e retrato do consenso (sem dados de usuario).
+        marketData: await marketDataSummary(),
         // So indica SE existe segredo proprio (nunca o valor).
         authAvailable: isAuthAvailable(),
         authSecretConfigured: isAuthSecretConfigured(),
