@@ -47,7 +47,7 @@ revoke all on table public.invest_track_decision_history from anon, authenticate
 
 -- Decisao registrada e imutavel: so "outcome" pode mudar depois.
 create or replace function public.invest_track_decision_history_immutable()
-returns trigger language plpgsql set search_path = '' as $
+returns trigger language plpgsql set search_path = '' as $$
 begin
   if new.user_id is distinct from old.user_id
      or new.entry_id is distinct from old.entry_id
