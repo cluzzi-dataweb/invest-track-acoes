@@ -132,6 +132,15 @@ export function createDecisionHistoryStore({ url, serviceKey, table = 'invest_tr
       // ignore-duplicates: registro ja existente conta como aceito (idempotente).
       return { accepted: rows.map((r) => r.entry_id), inserted: rows.length }
     },
+    // Total de registros de todas as contas (monitoramento de crescimento). Sem ler dados.
+    async count() {
+      if (!configured()) return null
+      const response = await fetchImpl(`${base}/rest/v1/${table}?select=entry_id&limit=1`, { method: 'HEAD', headers: headers({ Prefer: 'count=exact' }) })
+      if (!response.ok) return null
+      const range = String(response.headers?.get?.('content-range') ?? '')
+      const total = Number(range.split('/')[1])
+      return Number.isFinite(total) ? total : null
+    },
     async list(userId, { since, before, limit } = {}) {
       if (!configured()) throw new Error('Banco em nuvem nao configurado.')
       const uid = String(userId ?? '').trim()
