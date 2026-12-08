@@ -115,7 +115,11 @@ export function createDecisionHistoryStore({ url, serviceKey, table = 'invest_tr
       const body = typeof response.text === 'function' ? await response.text() : ''
       throw new Error(`Falha no historico de decisoes: ${response.status} ${String(body).slice(0, 160)}`)
     }
-    return response.status === 204 ? null : response.json()
+    // return=minimal: o PostgREST responde 201 SEM corpo. Ler texto e so entao interpretar
+    // (json() em corpo vazio lancava erro e a gravacao bem-sucedida virava 503).
+    if (response.status === 204) return null
+    const raw = typeof response.text === 'function' ? await response.text() : JSON.stringify(await response.json())
+    return raw ? JSON.parse(raw) : null
   }
 
   return {

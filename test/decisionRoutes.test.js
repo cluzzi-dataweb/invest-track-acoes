@@ -26,7 +26,7 @@ function fakeSupabase() {
     }
     out.sort((a, b) => b.decided_at.localeCompare(a.decided_at))
     out = out.slice(0, Number(u.searchParams.get('limit')))
-    return { ok: true, status: 200, json: async () => out, text: async () => '' }
+    return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) }
   }
   return { rows, fetchImpl, setDown: (v) => { down = v } }
 }

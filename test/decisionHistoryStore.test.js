@@ -13,7 +13,9 @@ function fakeFetch() {
   const calls = []
   const fn = async (url, options) => {
     calls.push({ url, options })
-    return { ok: true, status: options.method === 'POST' ? 201 : 200, json: async () => [], text: async () => '' }
+    // Igual ao PostgREST real: POST com return=minimal = 201 sem corpo (json() lanca).
+    const post = options.method === 'POST'
+    return { ok: true, status: post ? 201 : 200, json: async () => { if (post) throw new SyntaxError('Unexpected end of JSON input'); return [] }, text: async () => (post ? '' : '[]') }
   }
   return { fn, calls }
 }
