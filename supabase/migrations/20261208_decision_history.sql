@@ -45,26 +45,27 @@ alter table public.invest_track_decision_history enable row level security;
 alter table public.invest_track_decision_history force row level security;
 revoke all on table public.invest_track_decision_history from anon, authenticated;
 
--- Decisao registrada e imutavel: so "outcome" pode mudar depois.
+-- Protecao do historico (vale para todos os papeis, inclusive a service role):
+-- - UPDATE: a linha inteira e imutavel, exceto "outcome" (avaliacao futura 7/30/90/180 dias).
+-- - DELETE e TRUNCATE: bloqueados. Manutencao autorizada libera so na propria transacao com
+--   set local invest_track.allow_history_delete = 'on';
+--   (a API do app nao tem como enviar essa liberacao). DROP TABLE do rollback nao e afetado.
 create or replace function public.invest_track_decision_history_immutable()
 returns trigger language plpgsql set search_path = '' as $$
 begin
-  if new.user_id is distinct from old.user_id
-     or new.entry_id is distinct from old.entry_id
-     or new.ticker is distinct from old.ticker
-     or new.decided_at is distinct from old.decided_at
-     or new.engine_version is distinct from old.engine_version
-     or new.rule_id is distinct from old.rule_id
-     or new.decision is distinct from old.decision
-     or new.kind is distinct from old.kind
-     or new.event_key is distinct from old.event_key
-     or new.session_key is distinct from old.session_key
-     or new.price_basis is distinct from old.price_basis
-     or new.params_id is distinct from old.params_id
-     or new.snapshot is distinct from old.snapshot then
-    raise exception 'decisao registrada e imutavel';
+  if tg_op = 'UPDATE' then
+    if (to_jsonb(new) - 'outcome') is distinct from (to_jsonb(old) - 'outcome') then
+      raise exception 'decisao registrada e imutavel: so o campo outcome pode ser atualizado';
+    end if;
+    return new;
   end if;
-  return new;
+  if coalesce(current_setting('invest_track.allow_history_delete', true), '') <> 'on' then
+    raise exception 'exclusao do historico de decisoes bloqueada (manutencao autorizada: set local invest_track.allow_history_delete = ''on'')';
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return null;
 end;
 $$;
 
@@ -72,3 +73,13 @@ drop trigger if exists invest_track_decision_history_immutable on public.invest_
 create trigger invest_track_decision_history_immutable
   before update on public.invest_track_decision_history
   for each row execute function public.invest_track_decision_history_immutable();
+
+drop trigger if exists invest_track_decision_history_no_delete on public.invest_track_decision_history;
+create trigger invest_track_decision_history_no_delete
+  before delete on public.invest_track_decision_history
+  for each row execute function public.invest_track_decision_history_immutable();
+
+drop trigger if exists invest_track_decision_history_no_truncate on public.invest_track_decision_history;
+create trigger invest_track_decision_history_no_truncate
+  before truncate on public.invest_track_decision_history
+  for each statement execute function public.invest_track_decision_history_immutable();
