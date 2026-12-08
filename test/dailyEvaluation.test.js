@@ -121,3 +121,12 @@ test('decisao do servidor = decisao do app para os mesmos dados', () => {
   assert.equal(evaluations[0].result.decision, appRows[0].decision.decision)
   assert.equal(evaluations[0].result.ruleId, appRows[0].decision.ruleId)
 })
+
+test('status registra o tamanho do historico (contagem e estimativa em MB)', async () => {
+  const store = memoryStore()
+  store.count = async () => 10000
+  const { run } = setup({ store })
+  const s = await run({ final: true })
+  assert.equal(s.historyRows, 10000)
+  assert.equal(s.historyEstimatedMb, 11.2)
+})

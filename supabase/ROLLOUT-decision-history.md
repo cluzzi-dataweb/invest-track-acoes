@@ -5,6 +5,20 @@ Status: **desligado em producao**. Nada deste roteiro deve ser executado sem aut
 Sem a flag, o app funciona igual: o historico fica no aparelho (por conta) e a rota
 `/api/decisions` responde 503 `{enabled:false}` sem tocar no banco.
 
+## Estado em 2026-12-08 (versao 20261208-7)
+
+- Pre-requisitos cumpridos: segredo proprio e forte em producao (`authSecretStrong: true`),
+  Supabase acessivel, backups automaticos por conta (aparelho) e por deploy (servidor).
+- Migration validada em Postgres real (PGlite): aplica e reaplica, deduplica, decisao
+  imutavel, anon/authenticated sem acesso, RLS sem policy, rollback.
+- Avaliacao diaria pronta (Vercel Cron 18:30 e 20:30 de Brasilia, dias uteis); fica
+  "desligado" ate a flag. Status em `/api/health` -> `dailyEval` (inclui `historyRows` e
+  `historyEstimatedMb`).
+- Falta: aplicar a migration em producao. Sem acesso SQL pelo agente (a chave fica so na
+  Vercel). Caminho: SQL Editor do Supabase -> colar `supabase/migrations/20261208_decision_history.sql`
+  -> Run. Antes, ver o espaco: `select pg_size_pretty(pg_database_size(current_database()));`
+  (plano gratis: 500 MB). Depois: flag `DECISION_HISTORY_ENABLED=1` em Production + redeploy.
+
 ## 0. Pre-requisitos (verificar antes de tudo)
 
 1. `AUTH_TOKEN_SECRET` definido na Vercel com 16+ caracteres e diferente do padrao de dev.

@@ -14,6 +14,8 @@ import { recordDecisions, lastProtectionByTicker, priceBasisFor, PRICE_BASIS } f
 import { positionRow, evaluatePositions, evaluateWatch, marketSnapshot, engineParamsFor, dateFormatter, normalizeTicker } from '../lib/evaluation.js'
 
 export const DAILY_EVAL_STATUS_KEY = 'system:daily-eval'
+// Medido em Postgres (tabela + indices), ver supabase/ROLLOUT-decision-history.md.
+export const BYTES_PER_HISTORY_ROW = 1116
 const MAX_ERRORS = 10
 const HISTORY_PAGES = 5
 
@@ -157,6 +159,16 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
       status.lastSuccessAt = nowIso
       status.lastSuccessSession = info.dateKey
       status.lastSuccessFinal = final
+    }
+    // Crescimento do historico (todas as contas): contagem + estimativa em MB.
+    if (typeof store.count === 'function') {
+      try {
+        const rows = await store.count()
+        if (Number.isFinite(rows)) {
+          status.historyRows = rows
+          status.historyEstimatedMb = Math.round((rows * BYTES_PER_HISTORY_ROW) / 1e5) / 10
+        }
+      } catch (error) { log(error) }
     }
     status.durationMs = now() - startedMs
     return save()

@@ -140,7 +140,7 @@ async function dailyEvalSummary() {
   if (Date.now() - dailyEvalStatusCache.at > DAILY_EVAL_STATUS_TTL_MS) {
     let s = null
     try { s = (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null } catch {}
-    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, recorded: s.recorded, accounts: s.accounts, tickers: s.tickers, errors: (s.errors || []).length } }
+    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, recorded: s.recorded, historyRows: s.historyRows ?? null, historyEstimatedMb: s.historyEstimatedMb ?? null, accounts: s.accounts, tickers: s.tickers, errors: (s.errors || []).length } }
   }
   return dailyEvalStatusCache.value
 }

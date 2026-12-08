@@ -23,7 +23,9 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 ## Mudancas que quebram em silencio
 - Versao unica: `APP_VERSION` (app.js) = `data-app-version` = todo `?v=` e import map do index.html. Lib nova: import map + shim `window.X` + `vercel.json` builds. `test/versioning.test.js` cobre.
 - Arquivos com CRLF (app.js, style.css, index.html): editar normalizando para LF e gravar CRLF; patch textual falha com final de linha misto.
-- Backend em dobro: `server/index.js` (dev) e `api/index.js` (Vercel) — toda rota/health muda nos dois; logica comum vai em `server/*.js` compartilhado.
+- Backend em dobro: `server/index.js` (dev) e `api/index.js` (Vercel) — toda rota/health muda nos dois; logica comum vai em `server/*.js` compartilhado. Excecao: `/api/cron/daily-eval` so na Vercel.
+- Entradas do motor (cotacao, historico, analistas, trailing, concentracao) so em `lib/evaluation.js`: o app delega e a avaliacao diaria do servidor (`server/dailyEvaluation.js`) usa o mesmo. Mudou lib/app/index: subir `APP_VERSION` (cache misturando app novo com index antigo quebra `window.Evaluation`).
+- Prova barata de refatoracao do motor: harness com mesma semente e `Date.now` fixo, codigo antigo x novo, comparar decisao/regra/dimensoes por ativo (mascarar R$ por causa da cotacao ao vivo).
 
 ## Sincronizacao e historico (F1.1)
 - Envio a nuvem e ler-mesclar-gravar (`mergeBeforePush`), nunca PUT cego do estado local: aparelho parado sobrescrevia maxima/carteira mais nova. Erro no GET (exceto 404) = nao envia.
@@ -41,7 +43,18 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - Migrations: validar em Postgres real com PGlite (`npm i @electric-sql/pglite` no scratchpad) antes de qualquer ambiente; `$$` dentro de `node -e "..."` no bash vira o PID e quebra o corpo de funcao (aconteceu). `test/migrations.test.js` barra `$$` desbalanceado.
 - A API da 3333 roda com `node --watch`: editar `server/` reinicia esse processo (nao foi encerrado por nos, mas passa a rodar o codigo novo).
 
+## Contas, backup e producao (Etapa 1 final)
+- Dados locais pertencem a UMA conta (`b3app_local_owner`): outra conta entrando isola (copia `b3app_account_stash::u:<id>`) e limpa; "Sair" salva, guarda copia e limpa. Copia automatica e export so da conta atual. Restaurar marca `updatedAt` nos ativos (senao exclusao antiga os remove de novo).
+- Producao sem Supabase responde 503 em conta/dados (`server/cloudPolicy.js`); nunca memoria em producao. Servidor copia a nuvem de cada conta antes da 1a gravacao por deploy (`snapshot:legacy:<id>:<sha>`); listagens de contas filtram `legacy:`.
+- Segredos: `vercel env add NOME production --sensitive --yes` com valor via pipe de `crypto.randomBytes` (nunca na tela). Preview no modo nao interativo exige branch: passar `""` (todos) e `--value` via spawn sem eco. Development nao aceita `--sensitive`. Rotacao: guardar antes um token de conta de teste e provar 401 depois.
+- `vercel curl` cria um "Protection Bypass for Automation" a cada uso: revogar ao fim via `vercel api` PATCH `/v1/projects/<id>/protection-bypass` com `{revoke:{secret,regenerate:false}}` (valor so por stdin). `vercel crons run <path>` dispara o agendamento na hora.
+- Repositorio GitHub e PUBLICO: docs/skill/testes nunca com segredo, e-mail ou dado de carteira. Agendamento fica na Vercel (GitHub desativa cron de repo publico apos 60 dias sem atividade).
+- Sem acesso SQL ao Supabase daqui (sem CLI/token; chave so na Vercel, nao copiar): migration = SQL Editor pelo usuario.
+
 ## Armadilhas de ferramenta
+- A ferramenta Bash remove barras invertidas ate em heredoc com 'EOF': JSON/regex/Markdown com barra invertida vai por arquivo escrito com Write/Edit. `sed -i` e Edit podem trocar CRLF por LF: renormalizar e conferir com `file`.
+- No dev, `fetchApiJson` tenta 3333 e depois a origem: so cai para o proximo endereco em falha de rede (resposta HTTP e a resposta). Logo apos editar `server/`, a 3333 reinicia (--watch) e as primeiras chamadas falham.
+- `git add -A` pega `server/data/users*.json` do servidor local (contas de teste): ja no .gitignore; conferir `git status` antes do commit.
 - Regex com barra invertida ou crases dentro de `node -e` no bash perde escapes em silencio (`/^\d{4}/` virou `/^d{4}/`). Usar Edit ou script em arquivo.
 
 ## Verificar barato
@@ -49,6 +62,6 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 2. Navegador so no fim: vite na 5173 + API ja existente na 3333, Edge headless `--remote-debugging-port` com perfil temporario; harness compara badge de cada tela com o indice unico e permite deslocar `Date.now` para simular o pregao seguinte.
 
 ## Limites do usuario (permanentes)
-- Sem commit, push, deploy ou alteracao no Supabase de producao sem autorizacao. Migrations so locais.
+- Sem commit, push, deploy ou alteracao no Supabase de producao sem autorizacao especifica (cada etapa autorizada vale so para ela).
 - Nao encerrar processos que nao foram iniciados na sessao (ex.: servidor da 3333 de origem nao confirmada). Encerrar os proprios conferindo PID e comando.
 - Nao inventar dados, nao executar operacoes financeiras, preservar carteira/historico/backups/config.
