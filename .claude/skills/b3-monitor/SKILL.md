@@ -37,6 +37,8 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - Exclusao de posicao grava `portfolioDeletions[TICKER] = data`; so edicao posterior vence. Sem isso aparelho desatualizado ressuscita o ativo.
 - Rollback nao e neutro: a versao antiga monta o payload com lista fixa de campos e APAGA da nuvem o que nao conhece. Conferir `git show <deploy>:app.js` antes de prometer preservacao.
 - Segredo de token: `server/authSecret.js`; em producao (VERCEL=1/NODE_ENV=production) sem segredo proprio = login 503. Verificar producao sem ler o valor: `vercel env ls` (nomes) + token forjado com o segredo padrao em `/api/auth/me` deve dar 401.
+- Publicacao: Vercel ligada ao GitHub. Push em branch = Preview automatico; push/merge na `main` = PRODUCAO. Preview tem protecao (302): usar `MSYS_NO_PATHCONV=1 vercel curl /api/health --deployment <url>` (sem a variavel o Git Bash troca `/api/...` por caminho do Windows). Preview NAO tem `SUPABASE_URL`: nuvem em memoria por instancia (GET 404 e PUT 409 entre instancias sao artefato, nao bug).
+- Migrations: validar em Postgres real com PGlite (`npm i @electric-sql/pglite` no scratchpad) antes de qualquer ambiente; `$$` dentro de `node -e "..."` no bash vira o PID e quebra o corpo de funcao (aconteceu). `test/migrations.test.js` barra `$$` desbalanceado.
 - A API da 3333 roda com `node --watch`: editar `server/` reinicia esse processo (nao foi encerrado por nos, mas passa a rodar o codigo novo).
 
 ## Armadilhas de ferramenta
