@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured, DEV_TOKEN_SECRET } from '../server/decisionHistoryStore.js'
 import { createDecisionRoutes } from '../server/decisionRoutes.js'
 
-// Simulador do PostgREST do Supabase: aplica user_id=eq, decided_at gt/lt, order desc,
-// limit e a chave primaria (user_id, entry_id) com ignore-duplicates.
+// Simulador do PostgREST do Supabase: aplica user_id=eq, decided_at gt/gte/lt, o filtro
+// or=(...) do cursor composto, order decided_at desc + entry_id desc, limit e a chave
+// primaria (user_id, entry_id) com ignore-duplicates. return=representation devolve SO
+// as linhas inseridas (como o PostgREST real); return=minimal devolve 201 sem corpo.
 function fakeSupabase() {
   const rows = new Map()
   let down = false
@@ -12,19 +14,28 @@ function fakeSupabase() {
     if (down) throw new Error('fetch failed')
     const u = new URL(url)
     if (options.method === 'POST') {
+      const created = []
       for (const r of JSON.parse(options.body)) {
         const key = `${r.user_id}|${r.entry_id}`
-        if (!rows.has(key)) rows.set(key, r) // ignore-duplicates
+        if (!rows.has(key)) { rows.set(key, r); created.push({ entry_id: r.entry_id }) } // ignore-duplicates
       }
-      return { ok: true, status: 201, json: async () => null, text: async () => '' }
+      const body = /return=representation/.test(options.headers?.Prefer || '') ? JSON.stringify(created) : ''
+      return { ok: true, status: 201, json: async () => JSON.parse(body), text: async () => body }
     }
     let out = [...rows.values()]
     for (const [k, v] of u.searchParams) {
       if (k === 'user_id') out = out.filter((r) => `eq.${r.user_id}` === v)
       if (k === 'decided_at' && v.startsWith('gt.')) out = out.filter((r) => r.decided_at > v.slice(3))
+      if (k === 'decided_at' && v.startsWith('gte.')) out = out.filter((r) => r.decided_at >= v.slice(4))
       if (k === 'decided_at' && v.startsWith('lt.')) out = out.filter((r) => r.decided_at < v.slice(3))
+      if (k === 'or') {
+        const m = /^\(decided_at\.lt\."([^"]+)",and\(decided_at\.eq\."([^"]+)",entry_id\.lt\."((?:[^"\\]|\\.)*)"\)\)$/.exec(v)
+        assert.ok(m, `filtro or inesperado: ${v}`)
+        const id = m[3].replace(/\\(.)/g, '$1')
+        out = out.filter((r) => r.decided_at < m[1] || (r.decided_at === m[2] && r.entry_id < id))
+      }
     }
-    out.sort((a, b) => b.decided_at.localeCompare(a.decided_at))
+    out.sort((a, b) => b.decided_at.localeCompare(a.decided_at) || b.entry_id.localeCompare(a.entry_id))
     out = out.slice(0, Number(u.searchParams.get('limit')))
     return { ok: true, status: 200, json: async () => out, text: async () => JSON.stringify(out) }
   }
@@ -112,6 +123,31 @@ test('paginacao: limite respeitado e cursor "before" continua de onde parou', as
   const p3 = await handle({ method: 'GET', userId: 'u', query: { limit: '2', before: p2.body.nextBefore } })
   assert.equal(p3.body.entries.length, 1)
   assert.equal(p3.body.nextBefore, null)
+})
+
+test('paginacao: registros com o MESMO horario nunca se perdem na virada de pagina', async () => {
+  const { handle } = setup()
+  const same = '2026-12-08T23:30:00.000Z'
+  const ids = ['A', 'B', 'C', 'D', 'E'].map((t) => `${t}3|s:2026-12-08:close|p`)
+  await handle({ method: 'POST', userId: 'u', body: { entries: ids.map((id, i) => entry(8, { id, ticker: `${'ABCDE'[i]}AAA3`, at: same })) } })
+  const seen = []
+  let before = null
+  for (let page = 0; page < 5; page += 1) {
+    const p = await handle({ method: 'GET', userId: 'u', query: { limit: '2', ...(before ? { before } : {}) } })
+    seen.push(...p.body.entries.map((e) => e.id))
+    before = p.body.nextBefore
+    if (!before) break
+  }
+  assert.deepEqual(seen.sort(), ids.slice().sort())
+})
+
+test('gravacao informa inseridos x ja existentes (idempotencia)', async () => {
+  const { handle } = setup()
+  const first = await handle({ method: 'POST', userId: 'u', body: { entries: [entry(1), entry(2)] } })
+  assert.equal(first.body.inserted, 2)
+  assert.equal(first.body.duplicates, 0)
+  const again = await handle({ method: 'POST', userId: 'u', body: { entries: [entry(1), entry(2), entry(3)] } })
+  assert.deepEqual([again.body.inserted, again.body.duplicates, again.body.accepted.length], [1, 2, 3])
 })
 
 test('Supabase fora do ar: 503 com retry e sem detalhe interno; ao voltar, reenvio idempotente', async () => {

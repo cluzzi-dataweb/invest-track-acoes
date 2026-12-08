@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDailyEvaluation, buildEvaluations } from '../server/dailyEvaluation.js'
-import { positionRow, evaluatePositions } from '../lib/evaluation.js'
+import { createDailyEvaluation, buildEvaluations, dailyEvalHealth, recentHistory } from '../server/dailyEvaluation.js'
+import { positionRow, evaluatePositions, evaluateWatch, marketSnapshot } from '../lib/evaluation.js'
+import { recordDecisions } from '../lib/decisionHistory.js'
+import { isTestAccountEmail } from '../server/accountFilter.js'
 
 const AFTER_CLOSE = Date.parse('2026-12-08T21:30:00Z') // terca, 18:30 em Brasilia
 const SATURDAY = Date.parse('2026-12-12T21:30:00Z')
@@ -43,8 +45,8 @@ function memoryStore() {
 }
 
 const accounts = [
-  { userId: 'u-a', data: { portfolio: [{ ticker: 'AAAA3', quantity: 100, avgPrice: 25, createdAt: '2026-06-01T00:00:00Z' }, { ticker: 'SEMD3', quantity: 10, avgPrice: 10 }], watchlist: [{ ticker: 'WWWW3' }], settings: {} } },
-  { userId: 'u-b', data: { portfolio: [{ ticker: 'AAAA3', quantity: 5, avgPrice: 40 }], watchlist: [], settings: {} } },
+  { userId: 'u-a', email: 'a@exemplo.com.br', data: { portfolio: [{ ticker: 'AAAA3', quantity: 100, avgPrice: 25, createdAt: '2026-06-01T00:00:00Z' }, { ticker: 'SEMD3', quantity: 10, avgPrice: 10 }], watchlist: [{ ticker: 'WWWW3' }], settings: {} } },
+  { userId: 'u-b', email: 'b@exemplo.com.br', data: { portfolio: [{ ticker: 'AAAA3', quantity: 5, avgPrice: 40 }], watchlist: [], settings: {} } },
 ]
 
 function setup(overrides = {}) {
@@ -120,6 +122,96 @@ test('decisao do servidor = decisao do app para os mesmos dados', () => {
   const appRows = evaluatePositions([positionRow({ asset: data.portfolio[0], ...m }, AFTER_CLOSE)], { settings: {} })
   assert.equal(evaluations[0].result.decision, appRows[0].decision.decision)
   assert.equal(evaluations[0].result.ruleId, appRows[0].decision.ruleId)
+})
+
+test('contas de teste (dominios reservados) e sem e-mail ficam fora; registros delas nao sao gravados', async () => {
+  assert.equal(isTestAccountEmail('teste-1@example.invalid'), true)
+  assert.equal(isTestAccountEmail('x@sub.example.com'), true)
+  assert.equal(isTestAccountEmail('x@exemplo.com.br'), false)
+  assert.equal(isTestAccountEmail('x@gmail.com'), false)
+  const extra = [...accounts, { userId: 'u-t', email: 'teste-9@example.invalid', data: accounts[0].data }, { userId: 'u-x', data: accounts[0].data }]
+  const { run, store } = setup({ listAccounts: async () => extra })
+  const s = await run({ final: true })
+  assert.equal(s.accounts, 2)
+  assert.equal(s.accountsSkipped, 2)
+  assert.equal(store.rows.has('u-t'), false)
+  assert.equal(store.rows.has('u-x'), false)
+})
+
+test('tempo esgotado: a proxima execucao continua pelas pendentes, sem refazer nem duplicar', async () => {
+  const many = Array.from({ length: 6 }, (_, i) => ({ userId: `c${i}`, email: `c${i}@exemplo.com.br`, data: accounts[1].data }))
+  let clock = AFTER_CLOSE
+  const store = memoryStore()
+  let saved = null
+  const loaded = []
+  const mk = () => createDailyEvaluation({
+    listAccounts: async () => many,
+    loadMarket: async (t) => { loaded.push(t.length); return marketFor(t) },
+    store, readStatus: async () => saved, writeStatus: async (s) => { saved = JSON.parse(JSON.stringify(s)) },
+    now: () => { clock += 4000; return clock }, budgetMs: 15000,
+  })
+  const s1 = await mk()({ final: true })
+  assert.equal(s1.lastStatus, 'parcial')
+  assert.ok(s1.accountsProcessed > 0 && s1.accountsRemaining > 0)
+  const firstBatch = new Set(store.rows.keys())
+  const s2 = await mk()({ final: true })
+  assert.equal(s2.accountsProcessed, s1.accountsRemaining, 'so as pendentes')
+  assert.equal(s2.lastStatus, 'ok')
+  assert.equal(store.rows.size, 6)
+  for (const k of firstBatch) assert.ok(store.rows.has(k))
+  const s3 = await mk()({ final: true })
+  assert.equal(s3.accountsProcessed, 0)
+  assert.equal(loaded.length, 2, 'execucao sem pendentes nao baixa cotacoes')
+  assert.equal(s3.sessionRecorded, s1.recorded + s2.recorded)
+})
+
+test('final pula conta que a inicial concluiu sem pendencias', async () => {
+  const { run } = setup({ listAccounts: async () => [accounts[1]] })
+  const s1 = await run({ final: false })
+  assert.equal(s1.deferred, 0)
+  const s2 = await run({ final: true })
+  assert.equal(s2.accountsProcessed, 0)
+  assert.equal(s2.lastFinalSession, '2026-12-08')
+})
+
+test('monitoramento: atrasado, sem registros e ok', () => {
+  const late = Date.parse('2026-12-09T03:00:00Z') // 00:00 BRT de 09/12: pregao de 08/12 ja devido
+  assert.deepEqual(dailyEvalHealth({ lastFinalSession: '2026-12-04', lastStatus: 'ok' }, late), { state: 'atrasado', missedSessions: 2, dueSession: '2026-12-08' })
+  assert.equal(dailyEvalHealth({ lastFinalSession: '2026-12-08', lastFinalAccounts: 1, lastFinalTickers: 5, lastFinalSessionRecorded: 0 }, late).state, 'sem-registros')
+  assert.equal(dailyEvalHealth({ lastFinalSession: '2026-12-08', lastFinalAccounts: 1, lastFinalTickers: 5, lastFinalSessionRecorded: 12 }, late).state, 'ok')
+  // 19:00 BRT de 08/12: a final ainda nao rodou; o devido e 07/12.
+  assert.equal(dailyEvalHealth({ lastFinalSession: '2026-12-07' }, Date.parse('2026-12-08T22:00:00Z')).state, 'ok')
+  assert.equal(dailyEvalHealth({ lastStatus: 'desligado' }, late).state, 'desligado')
+})
+
+test('janela de historico: ativo sem mudanca recente nao gera mudanca falsa', async () => {
+  const periodic = { id: 'AAAA3|s:2026-12-05:close|p', kind: 'periodic', ticker: 'AAAA3', at: '2026-12-05T23:30:00.000Z', sessionKey: '2026-12-05', priceBasis: 'close', context: 'watch', ruleId: 'R16-SEM-OPORTUNIDADE', decision: 'AGUARDAR', snapshot: {} }
+  let asked = null
+  const store = { list: async (_u, q) => { asked = q; return { entries: [periodic], nextBefore: null } } }
+  const h = await recentHistory(store, 'u', AFTER_CLOSE)
+  assert.equal(asked.since, '2026-08-10T21:30:00.000Z')
+  const r = { ruleId: 'R16-SEM-OPORTUNIDADE', decision: 'AGUARDAR', context: 'watch', engineVersion: '1.2.0', headline: 'x' }
+  const { added } = recordDecisions(h, [{ ticker: 'AAAA3', context: 'watch', result: r, extra: { quoteStatus: 'last-close' } }], { nowIso: '2026-12-08T23:30:00.000Z', sessionKey: '2026-12-08' })
+  assert.deepEqual(added.map((e) => e.kind), ['periodic'])
+  assert.ok(added.every((e) => !String(e.id).startsWith('vigente:')))
+})
+
+test('cadastro inativo (R18): servidor e app decidem igual e nunca sugerem compra', () => {
+  const market = marketFor(['TRPL4'])
+  market.get('TRPL4').registry = { status: 'sem-registro-atual', successors: ['ISAE4'], note: 'Codigo ausente do FCA atual', referenceDate: '2025-01-01' }
+  const data = { portfolio: [], watchlist: [{ ticker: 'TRPL4' }], settings: {} }
+  const { evaluations } = buildEvaluations(data, market, AFTER_CLOSE, [])
+  assert.equal(evaluations[0].result.ruleId, 'R18-CADASTRO-INATIVO')
+  assert.equal(evaluations[0].result.decision, 'DADOS INSUFICIENTES')
+  assert.match(evaluations[0].result.headline, /ISAE4/)
+  const m = market.get('TRPL4')
+  const snap = marketSnapshot({ quote: m.quote, history: m.history, splits: m.splits }, AFTER_CLOSE)
+  const app = evaluateWatch({ ticker: 'TRPL4', quoteState: snap.quoteState, quote: m.quote, market: snap, analyst: m.analyst }, { registry: (t) => market.get(t)?.registry || null })
+  assert.equal(app.ruleId, evaluations[0].result.ruleId)
+  const pos = buildEvaluations({ portfolio: [{ ticker: 'TRPL4', quantity: 10, avgPrice: 20 }], watchlist: [], settings: {} }, market, AFTER_CLOSE, [])
+  assert.match(pos.evaluations[0].result.headline, /nao e alterada automaticamente/)
+  delete market.get('TRPL4').registry
+  assert.notEqual(buildEvaluations(data, market, AFTER_CLOSE, []).evaluations[0].result.ruleId, 'R18-CADASTRO-INATIVO', 'sem cadastro = sem efeito')
 })
 
 test('status registra o tamanho do historico (contagem e estimativa em MB)', async () => {

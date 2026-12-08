@@ -90,6 +90,14 @@
     {
       "path": "/api/cron/daily-eval?final=1",
       "schedule": "30 23 * * 1-5"
+    },
+    {
+      "path": "/api/cron/daily-eval?final=1&recovery=1",
+      "schedule": "30 1 * * 2-6"
+    },
+    {
+      "path": "/api/cron/asset-map",
+      "schedule": "0 10 * * 1"
     }
   ]
 }

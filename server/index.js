@@ -19,6 +19,16 @@ const decisionHistoryStore = createDecisionHistoryStore({
 import { isCloudDatabaseConfigured, pingCloudDatabase } from './cloudDatabase.js'
 import { readLegacyUserCloudData, readPortfolio, writeLegacyUserCloudDataIfVersion, writePortfolio } from './storage.js'
 import { RETIRED_MESSAGE } from './cloudPolicy.js'
+import { createMarketDataStore, isMarketDataEnabled } from './marketDataStore.js'
+import { createAssetCatalog, searchResult } from './assetCatalog.js'
+
+// Cadastro de ativos (F2A): mesmo comportamento da Vercel; sem Supabase/flag fica vazio
+// e o tipo vem so do Yahoo (indicativo).
+const marketDataStore = createMarketDataStore({ url: process.env.SUPABASE_URL, serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY })
+const assetCatalog = createAssetCatalog({
+  load: async () => (isMarketDataEnabled() && marketDataStore.configured() ? marketDataStore.listAssetMap() : []),
+  log: (error) => console.error('[asset-catalog]', error?.message || error),
+})
 
 const yahooFinance = new YahooFinance()
 const analystSource = createAnalystSource({ yahooFinance })
@@ -628,23 +638,26 @@ app.get('/api/market/search', async (req, res) => {
   }
 
   try {
-    const payload = await yahooFinance.search(query, { lang: 'pt-BR', region: 'BR', quotesCount: 12, newsCount: 0 })
-    const entries = Array.isArray(payload?.quotes) ? payload.quotes : []
-
-    const results = entries
-      .filter((item) => item.exchange === 'SAO' || String(item.symbol ?? '').endsWith('.SA'))
-      .map((item) => ({
-        ticker: fromYahooSymbol(item.symbol),
-        name: item.longname ?? item.shortname ?? fromYahooSymbol(item.symbol),
-        type: (item.quoteType === 'MUTUALFUND' || item.quoteType === 'ETF') ? 'fii' : 'stock',
-        sector: '-',
-        exchange: 'B3',
-      }))
+    // Em pt-BR o Yahoo manda typeDisp "Ação" e a validacao da biblioteca recusa a resposta inteira.
+    const payload = await yahooFinance.search(query, { lang: 'pt-BR', region: 'BR', quotesCount: 12, newsCount: 0 }, { validateResult: false })
+    const entries = (Array.isArray(payload?.quotes) ? payload.quotes : []).filter((item) => item && typeof item.symbol === 'string' && (item.exchange === 'SAO' || item.symbol.endsWith('.SA')))
+    // Tipo por evidencia (cadastro CVM > Yahoo); ETF nunca vira FII.
+    const quoteTypes = Object.fromEntries(entries.map((item) => [fromYahooSymbol(item.symbol), item.quoteType]))
+    const infos = await assetCatalog.lookup(Object.keys(quoteTypes), quoteTypes)
+    const results = entries.map((item) => searchResult(item, infos.get(fromYahooSymbol(item.symbol))))
 
     return res.json({ results })
   } catch (error) {
     return res.status(502).json({ error: error.message })
   }
+})
+
+// F2A: situacao e tipo de ate 60 ativos (carteira + watchlist) em uma chamada.
+app.get('/api/assets/info', async (req, res) => {
+  const tickers = [...new Set(String(req.query.tickers ?? '').split(',').map(normalizeTicker).filter(Boolean))].slice(0, 60)
+  const infos = await assetCatalog.lookup(tickers)
+  res.set('Cache-Control', 'private, max-age=3600')
+  return res.json({ available: assetCatalog.available(), assets: [...infos.values()] })
 })
 
 app.get('/api/market/quote/:ticker', async (req, res) => {

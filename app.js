@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261208-7";
+const APP_VERSION = "20261209-1";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -61,15 +61,13 @@ const B3_FALLBACK = [
   { ticker: "GGBR3", name: "Gerdau ON" },
   { ticker: "CMIG4", name: "Cemig" },
   { ticker: "CMIG3", name: "Cemig ON" },
-  { ticker: "ELET3", name: "Eletrobras" },
-  { ticker: "ELET6", name: "Eletrobras PNB" },
+  { ticker: "AXIA3", name: "Axia Energia (ex-Eletrobras)" },
   { ticker: "EQTL3", name: "Equatorial Energia" },
   { ticker: "LREN3", name: "Lojas Renner" },
   { ticker: "RDOR3", name: "Rede D Or Sao Luiz" },
   { ticker: "B3SA3", name: "B3" },
   { ticker: "VBBR3", name: "Vibra Energia" },
-  { ticker: "CPLE6", name: "Copel" },
-  { ticker: "CPLE3", name: "Copel ON" },
+  { ticker: "CPLE3", name: "Copel" },
   { ticker: "VIVT3", name: "Vivo Telefonica" },
   { ticker: "TOTS3", name: "Totvs" },
   { ticker: "HYPE3", name: "Hypera Pharma" },
@@ -77,23 +75,21 @@ const B3_FALLBACK = [
   { ticker: "CSAN3", name: "Cosan" },
   { ticker: "RADL3", name: "Raia Drogasil" },
   { ticker: "FLRY3", name: "Fleury" },
-  { ticker: "BRFS3", name: "BRF" },
   { ticker: "CSNA3", name: "CSN" },
   { ticker: "USIM5", name: "Usiminas" },
   { ticker: "SLCE3", name: "SLC Agricola" },
   { ticker: "AGRO3", name: "BrasilAgro" },
-  { ticker: "MRFG3", name: "Marfrig" },
+  { ticker: "MBRF3", name: "MBRF Global Foods (Marfrig + BRF)" },
   { ticker: "BEEF3", name: "Minerva Foods" },
   { ticker: "MOVI3", name: "Movida" },
   { ticker: "MGLU3", name: "Magazine Luiza" },
-  { ticker: "NTCO3", name: "Natura" },
-  { ticker: "EMBR3", name: "Embraer" },
+  { ticker: "NATU3", name: "Natura" },
+  { ticker: "EMBJ3", name: "Embraer" },
   { ticker: "KLBN11", name: "Klabin" },
   { ticker: "HAPV3", name: "Hapvida" },
-  { ticker: "GNDI3", name: "Grupo Notre Dame Intermedica" },
   { ticker: "EGIE3", name: "Engie Brasil" },
   { ticker: "TAEE11", name: "Taesa" },
-  { ticker: "TRPL4", name: "ISA CTEEP" },
+  { ticker: "ISAE4", name: "ISA Energia Brasil" },
   { ticker: "ENGI11", name: "Energisa" },
   { ticker: "CYRE3", name: "Cyrela" },
   { ticker: "EZTC3", name: "EZTEC" },
@@ -105,7 +101,6 @@ const B3_FALLBACK = [
   { ticker: "HGLG11", name: "CSHG Logistica FII" },
   { ticker: "KNRI11", name: "Kinea Renda Imobiliaria FII" },
   { ticker: "XPML11", name: "XP Malls FII" },
-  { ticker: "BCFF11", name: "BTG Pactual Fundo de CRI FII" },
   { ticker: "BBSE3", name: "BB Seguridade" },
   { ticker: "ITSA4", name: "Itausa" },
   { ticker: "ITSA3", name: "Itausa ON" },
@@ -124,22 +119,18 @@ const B3_FALLBACK = [
   { ticker: "MYPK3", name: "Iochpe-Maxion" },
   { ticker: "ALPA4", name: "Alpargatas" },
   { ticker: "ALPA3", name: "Alpargatas ON" },
-  { ticker: "GOLL4", name: "Gol Linhas Aereas" },
-  { ticker: "AZUL4", name: "Azul Linhas Aereas" },
-  { ticker: "ARZZ3", name: "Arezzo" },
-  { ticker: "SOMA3", name: "Grupo Soma" },
+  { ticker: "AZUL3", name: "Azul Linhas Aereas" },
+  { ticker: "AZZA3", name: "Azzas 2154 (Arezzo + Soma)" },
   { ticker: "VIVA3", name: "Vivara" },
   { ticker: "TUPY3", name: "Tupy" },
   { ticker: "FRAS3", name: "Frasle Mobility" },
   { ticker: "RAIZ4", name: "Raizen" },
   { ticker: "SIMH3", name: "Simpar" },
   { ticker: "VAMO3", name: "Vamos" },
-  { ticker: "PETZ3", name: "Petz" },
   { ticker: "ASAI3", name: "Assai Atacadista" },
-  { ticker: "CRFB3", name: "Carrefour Brasil" },
   { ticker: "IRBR3", name: "IRB Brasil Resseguros" },
   { ticker: "QUAL3", name: "Qualicorp" },
-  { ticker: "ODPV3", name: "Odontoprev" },
+  { ticker: "SAUD3", name: "Odontoprev" },
   { ticker: "DASA3", name: "Diagnosticos da America" },
   { ticker: "GRND3", name: "Grendene" },
   { ticker: "AURE3", name: "Auren Energia" },
@@ -244,6 +235,8 @@ const state = {
     message: ""
   },
   marketSearchCache: new Map(),
+  // F2A: situacao no cadastro (CVM) por ticker; lido de /api/assets/info a cada 6 h.
+  assetInfo: { at: 0, key: "", map: new Map() },
   top10: [],
   top10Message: "",
   activeTab: "portfolio",
@@ -503,9 +496,20 @@ function getCloudStatusText() {
   return `${accountText} | nuvem ${syncText}`;
 }
 
+// Aviso so quando ha algo a fazer; rotina em dia nao ocupa espaco.
+function dailyEvalNotice() {
+  const d = state.apiHealth.dailyEval;
+  if (!d || !state.apiHealth.decisionHistory) return "";
+  const h = d.health?.state;
+  if (h === "atrasado") return ` | analise diaria atrasada${d.health.missedSessions ? ` (${d.health.missedSessions} pregao(oes))` : ""}`;
+  if (h === "sem-registros") return " | analise diaria sem registros no ultimo pregao";
+  if (d.lastStatus === "erro" || d.lastStatus === "parcial") return ` | analise diaria ${d.lastStatus === "erro" ? "com erro" : "incompleta"}: nova tentativa automatica`;
+  return "";
+}
+
 function getApiStatusText() {
   if (state.apiHealth.status === "ok") {
-    return "api online";
+    return `api online${dailyEvalNotice()}`;
   }
 
   if (state.apiHealth.status === "error") {
@@ -1836,6 +1840,8 @@ async function checkApiHealth() {
     state.apiHealth.cloudReachable = typeof payload?.cloudReachable === "boolean" ? payload.cloudReachable : null;
     // Historico de decisoes na nuvem: so quando o backend declara a tabela ativa.
     state.apiHealth.decisionHistory = payload?.decisionHistory === true;
+    // Rotina diaria do servidor (app fechado): atrasos e falhas aparecem na linha de status.
+    state.apiHealth.dailyEval = payload?.dailyEval && typeof payload.dailyEval === "object" ? payload.dailyEval : null;
   } catch (error) {
     state.apiHealth.cloudReachable = null;
     state.apiHealth.status = "error";
@@ -1844,6 +1850,39 @@ async function checkApiHealth() {
       .trim()
       .slice(0, 80);
   }
+}
+
+const ASSET_TYPE_LABEL = { acao: "acao", unit: "unit", bdr: "BDR", fii: "FII", etf: "ETF" };
+const INACTIVE_REGISTRY = new Set(["encerrado", "sem-registro-atual"]);
+
+// Complemento do nome na busca: tipo (so com evidencia) e codigo inativo com sucessor.
+function searchItemTag(item) {
+  if (INACTIVE_REGISTRY.has(item.status)) {
+    return ` · codigo inativo${item.successors?.length ? ` (atual: ${item.successors.join(", ")})` : ""}`;
+  }
+  return ASSET_TYPE_LABEL[item.type] ? ` · ${ASSET_TYPE_LABEL[item.type]}` : "";
+}
+
+// F2A: cadastro dos ativos acompanhados (uma chamada para carteira + watchlist + Top 10).
+async function refreshAssetInfo(tickers) {
+  const list = [...new Set(tickers.map(normalizeTicker).filter(Boolean))].sort().slice(0, 60);
+  const key = list.join(",");
+  if (!list.length || (key === state.assetInfo.key && Date.now() - state.assetInfo.at < 6 * 3600000)) return;
+  try {
+    const payload = await fetchApiJson(`/api/assets/info?tickers=${encodeURIComponent(key)}`);
+    const map = new Map();
+    for (const a of Array.isArray(payload?.assets) ? payload.assets : []) map.set(normalizeTicker(a.ticker), a);
+    state.assetInfo = { at: Date.now(), key, map };
+  } catch {
+    // Sem cadastro: nenhuma decisao muda (ausencia nao e evidencia).
+  }
+}
+
+// Mesma regra do servidor (server/assetCatalog.js registryInput).
+function registryFor(ticker) {
+  const a = state.assetInfo.map.get(normalizeTicker(ticker));
+  if (!a || a.stale || !INACTIVE_REGISTRY.has(a.status)) return null;
+  return { status: a.status, successors: a.successors || [], note: a.note || null, referenceDate: a.referenceDate || null };
 }
 
 async function searchMarket(query) {
@@ -1864,7 +1903,10 @@ async function searchMarket(query) {
     const normalized = results
       .map((item) => ({
         ticker: normalizeTicker(item.ticker),
-        name: String(item.name || "").trim()
+        name: String(item.name || "").trim(),
+        type: String(item.type || ""),
+        status: String(item.status || ""),
+        successors: Array.isArray(item.successors) ? item.successors.map(normalizeTicker).filter(Boolean) : []
       }))
       .filter((item) => item.ticker && item.name)
       .slice(0, 12);
@@ -1951,7 +1993,7 @@ function attachStockAutocomplete(form, { nameFieldName = "name", tickerFieldName
         (item, i) =>
           `<li class="autocomplete-item" data-index="${i}">
             <span class="ac-ticker">${escapeHtml(item.ticker)}</span>
-            <span class="ac-name">${escapeHtml(item.name)}</span>
+            <span class="ac-name">${escapeHtml(item.name)}${escapeHtml(searchItemTag(item))}</span>
           </li>`
       )
       .join("");
@@ -2530,7 +2572,7 @@ async function updateAllData() {
     // Historico resolvido nao precisa de cotacao: so alertas ativos entram na busca.
     for (const al of getActiveAlerts()) tickers.add(normalizeTicker(al.ticker));
 
-    await prefetchQuotesBatch([...tickers]);
+    await Promise.all([prefetchQuotesBatch([...tickers]), refreshAssetInfo([...tickers])]);
     // Fase 1 coleta gatilhos por ativo; fase 2 (finalizeUpdateCycle) decide com a
     // carteira inteira carregada (peso, protecoes) e so entao reconcilia alertas.
     const cycle = new Map();
@@ -2807,7 +2849,8 @@ function applyPortfolioContext(rows) {
     trailingMeta: state.trailingMeta,
     previousProtection: previousProtectionFor,
     fmt: fmtDate,
-    params: engineParams()
+    params: engineParams(),
+    registry: registryFor
   }).map((row) => ({ ...row, finalSignal: row.decision.decision, finalSignalReason: row.decision.headline }));
 }
 
@@ -2888,7 +2931,7 @@ function evaluateWatchTicker(ticker, fallback = {}) {
   const cached = state.analystCache.get(ticker)?.data;
   const analyst = cached && cached.available ? cached : (fallback.analyst || cached || { available: false });
   const result = window.Evaluation
-    ? window.Evaluation.evaluateWatch({ ticker, quoteState, quote, market, analyst }, { fmt: fmtDate, params: engineParams() })
+    ? window.Evaluation.evaluateWatch({ ticker, quoteState, quote, market, analyst }, { fmt: fmtDate, params: engineParams(), registry: registryFor })
     : noEngineResult(ticker, "watch");
   return { result, quoteState, quote, analyst };
 }
