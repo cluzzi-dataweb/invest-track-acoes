@@ -77,6 +77,24 @@ export function toRows(userId, entries) {
   return rows.filter((r) => r.entry_id && r.rule_id && r.engine_version)
 }
 
+const CURSOR_SEP = '~'
+
+// Cursor 'ISO~entry_id' (ou so ISO, formato antigo).
+export function parseCursor(value) {
+  const raw = String(value ?? '')
+  if (!raw) return null
+  const i = raw.indexOf(CURSOR_SEP)
+  const at = validIso(i >= 0 ? raw.slice(0, i) : raw)
+  if (!at) return null
+  const id = i >= 0 ? raw.slice(i + 1, i + 161) : ''
+  return { at, id: id || null }
+}
+
+// Valor entre aspas para filtros or=() do PostgREST (virgula, ponto, dois-pontos e parenteses).
+function quoteValue(v) {
+  return `"${String(v).replace(/[\\"]/g, (c) => `\\${c}`)}"`
+}
+
 export function fromRow(row) {
   return {
     id: row.entry_id,
@@ -127,14 +145,16 @@ export function createDecisionHistoryStore({ url, serviceKey, table = 'invest_tr
     async insert(userId, entries) {
       if (!configured()) throw new Error('Banco em nuvem nao configurado.')
       const rows = toRows(userId, entries)
-      if (!rows.length) return { accepted: [], inserted: 0 }
-      await request('?on_conflict=user_id,entry_id', {
+      if (!rows.length) return { accepted: [], inserted: 0, insertedIds: [], duplicates: 0 }
+      // return=representation + select=entry_id: o banco devolve SO as linhas realmente
+      // inseridas (ignore-duplicates omite as que ja existiam). Aceito = inserido + ja existente.
+      const created = await request('?on_conflict=user_id,entry_id&select=entry_id', {
         method: 'POST',
-        headers: headers({ Prefer: 'resolution=ignore-duplicates,return=minimal' }),
+        headers: headers({ Prefer: 'resolution=ignore-duplicates,return=representation' }),
         body: JSON.stringify(rows),
       })
-      // ignore-duplicates: registro ja existente conta como aceito (idempotente).
-      return { accepted: rows.map((r) => r.entry_id), inserted: rows.length }
+      const insertedIds = (Array.isArray(created) ? created : []).map((r) => r.entry_id)
+      return { accepted: rows.map((r) => r.entry_id), inserted: insertedIds.length, insertedIds, duplicates: rows.length - insertedIds.length }
     },
     // Total de registros de todas as contas (monitoramento de crescimento). Sem ler dados.
     async count() {
@@ -145,6 +165,9 @@ export function createDecisionHistoryStore({ url, serviceKey, table = 'invest_tr
       const total = Number(range.split('/')[1])
       return Number.isFinite(total) ? total : null
     },
+    // Paginacao por chave composta (decided_at, entry_id): registros com o mesmo horario
+    // nunca se perdem na virada de pagina. 'before' aceita o cursor devolvido (nextBefore)
+    // ou, por compatibilidade, so um horario ISO.
     async list(userId, { since, before, limit } = {}) {
       if (!configured()) throw new Error('Banco em nuvem nao configurado.')
       const uid = String(userId ?? '').trim()
@@ -152,13 +175,19 @@ export function createDecisionHistoryStore({ url, serviceKey, table = 'invest_tr
       const lim = Math.min(DECISION_HISTORY_LIMITS.maxListLimit, Math.max(1, Number(limit) || 500))
       const sinceIso = validIso(since)
       const filters = [`user_id=eq.${encodeURIComponent(uid)}`]
-      if (sinceIso) filters.push(`decided_at=gt.${encodeURIComponent(sinceIso)}`)
-      const beforeIso = validIso(before)
-      if (beforeIso) filters.push(`decided_at=lt.${encodeURIComponent(beforeIso)}`)
-      const rows = await request(`?${filters.join('&')}&select=*&order=decided_at.desc&limit=${lim}`, { method: 'GET', headers: headers() })
+      // gte: registro gravado no mesmo instante do ultimo visto volta (o cliente deduplica por id).
+      if (sinceIso) filters.push(`decided_at=gte.${encodeURIComponent(sinceIso)}`)
+      const cursor = parseCursor(before)
+      if (cursor?.id) {
+        filters.push(`or=${encodeURIComponent(`(decided_at.lt.${quoteValue(cursor.at)},and(decided_at.eq.${quoteValue(cursor.at)},entry_id.lt.${quoteValue(cursor.id)}))`)}`)
+      } else if (cursor) {
+        filters.push(`decided_at=lt.${encodeURIComponent(cursor.at)}`)
+      }
+      const rows = await request(`?${filters.join('&')}&select=*&order=decided_at.desc,entry_id.desc&limit=${lim}`, { method: 'GET', headers: headers() })
       const entries = (Array.isArray(rows) ? rows : []).map(fromRow)
-      // Pagina cheia: o proximo pedido continua antes do registro mais antigo recebido.
-      return { entries, nextBefore: entries.length === lim ? entries[entries.length - 1].at : null }
+      const last = entries[entries.length - 1]
+      // Pagina cheia: o proximo pedido continua depois do ultimo (horario, id) recebido.
+      return { entries, nextBefore: entries.length === lim ? `${validIso(last.at)}${CURSOR_SEP}${last.id}` : null }
     },
   }
 }

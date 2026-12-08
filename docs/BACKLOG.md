@@ -17,12 +17,19 @@
     estimativa e opcoes de reducao no relatorio da Etapa 2.
 
 ## Dados de mercado (F2)
-12. Busca de ativos (`/api/search`, dev e Vercel) classifica ETF e MUTUALFUND como "fii" (BOVA11 vira FII).
-    Trocar por `server/assetType.js` + `invest_track_asset_map` depois da migration F2A.
-13. Tickers padrao ausentes do cadastro CVM 2026 (MRFG3, NTCO3, EMBR3, GNDI3, TRPL4, BCFF11):
-    provavel renomeacao/incorporacao; confirmar antes de trocar a lista.
-14. F2B: fundamentos CVM DFP/ITR (13 a 30 MB por zip) fora da funcao serverless.
+14. F2B: inteligencia fundamentalista (plano em docs/f2b-plano.md). Fundamentos CVM DFP/ITR
+    (13 a 30 MB por zip) fora da funcao serverless.
+15. Codigos ativos que a companhia informa em outro formato no FCA (ex.: MBRF3 aparece como "ADR",
+    CSNA3, BPAC11, CMIN3): ficam fora do cadastro (sem efeito na decisao). Revisar se a F2B precisar do CNPJ.
+16. Relacao de troca (ex.: BCFF11 -> BTHF11 0,8; BRFS3 -> MBRF3 0,8521) nao e aplicada a posicao:
+    o usuario atualiza manualmente. Avaliar assistente de migracao de posicao com confirmacao.
 
+## Resolvido em 2026-12-09 (versao 20261209-1, aguardando publicacao)
+- Busca classifica tipo por evidencia (ETF nao vira FII), dev e Vercel.
+- Lista de sugestoes offline sem codigos encerrados (MRFG3, NTCO3, EMBR3, GNDI3, TRPL4, BCFF11, ELET3/6,
+  CPLE6, BRFS3, GOLL4, AZUL4, ARZZ3, SOMA3, PETZ3, CRFB3, ODPV3).
+- Historico: paginacao sem perda com horarios iguais; inseridos x ja existentes; janela de 120 dias.
+- Rotina diaria: contas de teste fora; pendentes primeiro; recuperacao as 22:30; monitoramento.
 
 ## Resolvido em 2026-12-08 (versao 20261208-7)
 - Historico na nuvem ativo; avaliacao diaria pelo Vercel Cron (21:30 e 23:30 UTC, dias uteis).

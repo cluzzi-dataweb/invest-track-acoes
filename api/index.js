@@ -1,7 +1,7 @@
 import YahooFinance from 'yahoo-finance2'
 import crypto from 'node:crypto'
-import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, listCloudRowsByPrefix, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
-import { createDailyEvaluation, DAILY_EVAL_STATUS_KEY } from '../server/dailyEvaluation.js'
+import { createCloudUser, getCloudDataByUserId, getCloudUserByEmail, getCloudWriteConfig, isCloudDatabaseConfigured, listCloudRowsByPrefix, listCloudUserEmails, pingCloudDatabase, writeCloudDataByUserId } from '../server/cloudDatabase.js'
+import { createDailyEvaluation, DAILY_EVAL_STATUS_KEY, dailyEvalHealth } from '../server/dailyEvaluation.js'
 import { analystFromApi, quoteFromApi } from '../lib/evaluation.js'
 import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
@@ -11,6 +11,7 @@ import { createDecisionRoutes } from '../server/decisionRoutes.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
 import { createCloudSnapshotter } from '../server/cloudSnapshot.js'
 import { createMarketDataStore, isMarketDataEnabled, refreshAssetMap } from '../server/marketDataStore.js'
+import { createAssetCatalog, registryInput, searchResult } from '../server/assetCatalog.js'
 import { CLOUD_UNAVAILABLE_MESSAGE, RETIRED_MESSAGE, cloudBlocked, isRetiredRoute, requiresDurableCloud } from '../server/cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
@@ -112,14 +113,32 @@ async function loadMarketForEvaluation(tickers) {
     }
   }
   await Promise.all([1, 2, 3, 4].map(worker))
+  // F2A: situacao no cadastro (mesma informacao que o app recebe em /api/assets/info).
+  try {
+    for (const [t, info] of await assetCatalog.lookup(tickers)) if (market.has(t)) market.get(t).registry = registryInput(info)
+  } catch (error) {
+    console.error('[daily-eval] cadastro', error?.message || error)
+  }
   return market
 }
 
 const marketDataStore = createMarketDataStore({ url: process.env.SUPABASE_URL, serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY })
 const ASSET_MAP_STATUS_KEY = 'system:asset-map'
+// Cadastro de ativos (F2A): uma leitura a cada 6 h por instancia; sem a migration/flag fica vazio.
+const assetCatalog = createAssetCatalog({
+  load: async () => (isMarketDataEnabled() && marketDataStore.configured() ? marketDataStore.listAssetMap() : []),
+  log: (error) => console.error('[asset-catalog]', error?.message || error),
+})
 
 const runDailyEvaluation = createDailyEvaluation({
-  listAccounts: async () => (await listCloudRowsByPrefix('legacy:')).map((r) => ({ userId: r.key.slice('legacy:'.length), data: r.data || {} })),
+  // E-mail so para tirar contas de teste (dominios reservados); sem e-mail a conta fica de fora.
+  listAccounts: async () => {
+    const [rows, emails] = await Promise.all([listCloudRowsByPrefix('legacy:'), listCloudUserEmails()])
+    return rows.map((r) => {
+      const userId = r.key.slice('legacy:'.length)
+      return { userId, email: emails.get(userId) || null, data: r.data || {} }
+    })
+  },
   loadMarket: loadMarketForEvaluation,
   store: decisionHistoryStore,
   // F2A: so depois da migration 20261209 e com MARKET_DATA_ENABLED=1.
@@ -146,9 +165,11 @@ async function dailyEvalSummary() {
   if (Date.now() - dailyEvalStatusCache.at > DAILY_EVAL_STATUS_TTL_MS) {
     let s = null
     try { s = (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null } catch {}
-    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, recorded: s.recorded, historyRows: s.historyRows ?? null, historyEstimatedMb: s.historyEstimatedMb ?? null, accounts: s.accounts, tickers: s.tickers, errors: (s.errors || []).length } }
+    dailyEvalStatusCache = { at: Date.now(), value: s && { lastRunAt: s.lastRunAt, lastStatus: s.lastStatus, sessionKey: s.sessionKey, lastSuccessAt: s.lastSuccessAt ?? null, lastSuccessSession: s.lastSuccessSession ?? null, lastFinalSession: s.lastFinalSession ?? null, recorded: s.recorded, duplicates: s.duplicates ?? null, sessionRecorded: s.sessionRecorded ?? null, historyRows: s.historyRows ?? null, historyEstimatedMb: s.historyEstimatedMb ?? null, accounts: s.accounts, accountsSkipped: s.accountsSkipped ?? null, accountsRemaining: s.accountsRemaining ?? null, tickers: s.tickers, durationMs: s.durationMs ?? null, budgetUsedPct: s.budgetUsedPct ?? null, consensusRecorded: s.consensusRecorded ?? null, errors: (s.errors || []).length } }
   }
-  return dailyEvalStatusCache.value
+  const v = dailyEvalStatusCache.value
+  // Saude recalculada a cada pedido (o tempo passa mesmo sem nova execucao).
+  return v && { ...v, health: dailyEvalHealth(v, Date.now()) }
 }
 let cloudPingCache = { at: 0, result: null }
 const AUTH_TOKEN_TTL_SECONDS = Number(process.env.AUTH_TOKEN_TTL_SECONDS ?? 60 * 60 * 24 * 30)
@@ -872,19 +893,23 @@ export default async function handler(req, res) {
       }
 
       const payload = await yahooFinance.search(query, { lang: 'pt-BR', region: 'BR', quotesCount: 12, newsCount: 0 })
-      const entries = Array.isArray(payload?.quotes) ? payload.quotes : []
+      const entries = (Array.isArray(payload?.quotes) ? payload.quotes : []).filter((item) => item.exchange === 'SAO' || String(item.symbol ?? '').endsWith('.SA'))
+      // Tipo por evidencia (cadastro CVM > Yahoo); ETF nunca vira FII.
+      const quoteTypes = Object.fromEntries(entries.map((item) => [fromYahooSymbol(item.symbol), item.quoteType]))
+      const infos = await assetCatalog.lookup(Object.keys(quoteTypes), quoteTypes)
 
-      const results = entries
-        .filter((item) => item.exchange === 'SAO' || String(item.symbol ?? '').endsWith('.SA'))
-        .map((item) => ({
-          ticker: fromYahooSymbol(item.symbol),
-          name: item.longname ?? item.shortname ?? fromYahooSymbol(item.symbol),
-          type: (item.quoteType === 'MUTUALFUND' || item.quoteType === 'ETF') ? 'fii' : 'stock',
-          sector: '-',
-          exchange: 'B3',
-        }))
+      const results = entries.map((item) => searchResult(item, infos.get(fromYahooSymbol(item.symbol))))
 
       sendJson(res, 200, { results })
+      return
+    }
+
+    // F2A: situacao e tipo de ate 60 ativos (carteira + watchlist) em uma chamada.
+    if (pathname === '/api/assets/info') {
+      const tickers = [...new Set(String(url.searchParams.get('tickers') ?? '').split(',').map(normalizeTicker).filter(Boolean))].slice(0, 60)
+      const infos = await assetCatalog.lookup(tickers)
+      res.setHeader('Cache-Control', 'private, max-age=3600')
+      sendJson(res, 200, { available: assetCatalog.available(), assets: [...infos.values()] })
       return
     }
 

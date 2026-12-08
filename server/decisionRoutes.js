@@ -31,7 +31,8 @@ export function createDecisionRoutes({ store, isEnabled, log = () => {} }) {
         const accepted = new Set(result.accepted)
         // Registros invalidos sao recusados de vez (nao adianta reenviar).
         const rejected = entries.map((e) => e?.id).filter((id) => id && !accepted.has(id))
-        return { status: 201, body: { accepted: result.accepted, rejected } }
+        // inserted = linhas novas no banco; duplicates = ja existiam (aceitas por idempotencia).
+        return { status: 201, body: { accepted: result.accepted, rejected, inserted: result.inserted ?? null, duplicates: result.duplicates ?? null } }
       }
       return { status: 405, body: { error: 'Metodo nao suportado nesta API.' } }
     } catch (error) {

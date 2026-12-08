@@ -189,3 +189,19 @@ export async function listCloudRowsByPrefix(prefix, { pageSize = 200, maxRows = 
   }
   return out
 }
+
+// Id e e-mail das contas (sem hash de senha): usado so para tirar contas de teste da rotina diaria.
+export async function listCloudUserEmails({ pageSize = 500, maxRows = 20000 } = {}) {
+  if (!isCloudDatabaseConfigured()) {
+    throw new Error('Banco em nuvem nao configurado.')
+  }
+  const out = new Map()
+  for (let offset = 0; offset < maxRows; offset += pageSize) {
+    const query = `?select=id,email&order=id.asc&limit=${pageSize}&offset=${offset}`
+    const rows = await requestSupabase(getRestUrl(SUPABASE_USERS_TABLE, query), { method: 'GET', headers: buildHeaders() })
+    const list = Array.isArray(rows) ? rows : []
+    for (const r of list) out.set(String(r.id), r.email || null)
+    if (list.length < pageSize) break
+  }
+  return out
+}

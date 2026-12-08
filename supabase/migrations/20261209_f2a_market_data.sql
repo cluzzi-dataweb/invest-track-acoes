@@ -1,30 +1,40 @@
 -- F2A: dados de mercado compartilhados (nao sao dados de usuario). APLICAR SOMENTE COM AUTORIZACAO.
--- Cria duas tabelas novas e uma funcao; nao altera nenhuma tabela existente.
+-- Cria duas tabelas novas e duas funcoes; nao altera nenhuma tabela existente.
 -- Rollback: 20261209_f2a_market_data_rollback.sql. Codigo: server/marketDataStore.js.
--- Ativacao no app: MARKET_DATA_ENABLED=1 (sem a variavel nada e gravado).
+-- Ativacao no app: MARKET_DATA_ENABLED=1 (sem a variavel nada e lido nem gravado).
 --
 -- Acesso: so o backend (service role). RLS ligado e forcado, sem policies; anon e
 -- authenticated sem nenhum privilegio.
+--
+-- Datas (nunca misturadas):
+--   reference_date = data de referencia do documento na CVM (ou do evento societario);
+--   published_at   = entrega do documento a CVM, quando o arquivo informa;
+--   fetched_at     = momento da coleta pelo app.
 
--- 1) Mapa ticker -> emissor/tipo (CVM: FCA valor_mobiliario + informe mensal FII).
---    Atualizado semanalmente por upsert. Ambiguo = mais de um CNPJ: fica sem CNPJ.
+-- 1) Cadastro de ativos: ticker -> emissor/tipo/situacao (CVM FCA + cadastro de companhias +
+--    informe mensal de FII + eventos curados com fonte). Atualizado semanalmente por upsert.
 create table if not exists public.invest_track_asset_map (
   ticker         text        primary key check (ticker ~ '^[A-Z][A-Z0-9]{3}[0-9]{1,2}$'),
   asset_type     text        not null check (asset_type in ('acao', 'unit', 'bdr', 'fii', 'etf', 'desconhecido')),
   cnpj           text                 check (cnpj is null or cnpj ~ '^[0-9]{14}$'),
   issuer_name    text                 check (issuer_name is null or char_length(issuer_name) <= 200),
-  status         text        not null check (status in ('ativo', 'encerrado', 'ambiguo')),
-  source         text        not null check (source in ('cvm-fca', 'cvm-fii-mensal')),
-  -- Data de referencia do documento na CVM (nao e a data da coleta).
+  -- ativo | encerrado (negociacao/registro encerrado) | sem-registro-atual (codigo sumiu do
+  -- documento atual com evidencia) | ambiguo (mais de um CNPJ: fica sem CNPJ).
+  status         text        not null check (status in ('ativo', 'encerrado', 'sem-registro-atual', 'ambiguo')),
+  successors     text[]      not null default '{}' check (cardinality(successors) <= 5),
+  note           text                 check (note is null or char_length(note) <= 500),
+  source         text        not null check (source in ('cvm-fca', 'cvm-fii-mensal', 'curadoria')),
   reference_date date,
+  published_at   date,
   fetched_at     timestamptz not null,
   updated_at     timestamptz not null default now(),
   check (status <> 'ambiguo' or cnpj is null)
 );
 create index if not exists invest_track_asset_map_cnpj_idx on public.invest_track_asset_map (cnpj);
 
--- 2) Retrato diario do consenso dos analistas (um por ticker e pregao).
---    Base para a "revisao do preco-alvo ao longo do tempo". Registro imutavel.
+-- 2) Retrato diario do consenso dos analistas (um por ticker e pregao), coletado pela rotina
+--    diaria. E a foto do consenso no dia da coleta, NAO uma recomendacao publicada naquele dia
+--    (a fonte nao informa a data de publicacao). Base para a revisao do preco-alvo no tempo.
 create table if not exists public.invest_track_consensus_snapshot (
   ticker         text        not null check (ticker ~ '^[A-Z0-9]{1,16}$'),
   session_key    date        not null,
@@ -35,7 +45,6 @@ create table if not exists public.invest_track_consensus_snapshot (
   recommendation text                 check (recommendation is null or char_length(recommendation) <= 30),
   distribution   jsonb       not null default '{}'::jsonb,
   source         text        not null check (source in ('yahoo')),
-  -- Momento da coleta (nao e a data de publicacao das recomendacoes).
   fetched_at     timestamptz not null,
   created_at     timestamptz not null default now(),
   primary key (ticker, session_key)
@@ -48,8 +57,40 @@ alter table public.invest_track_consensus_snapshot enable row level security;
 alter table public.invest_track_consensus_snapshot force row level security;
 revoke all on table public.invest_track_consensus_snapshot from anon, authenticated;
 
--- Consenso: UPDATE, DELETE e TRUNCATE bloqueados para todos os papeis. Manutencao
--- autorizada libera so na propria transacao: set local invest_track.allow_market_delete = 'on';
+-- Cadastro: atualizacao com data de referencia mais antiga e ignorada (arquivo velho nunca
+-- sobrescreve o novo). DELETE e TRUNCATE bloqueados; manutencao autorizada libera so na
+-- propria transacao: set local invest_track.allow_market_delete = 'on';
+create or replace function public.invest_track_asset_map_guard()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if tg_op = 'UPDATE' then
+    if old.reference_date is not null and (new.reference_date is null or new.reference_date < old.reference_date) then
+      return null;
+    end if;
+    new.updated_at := now();
+    return new;
+  end if;
+  if coalesce(current_setting('invest_track.allow_market_delete', true), '') <> 'on' then
+    raise exception 'exclusao do cadastro de ativos bloqueada (manutencao autorizada: set local invest_track.allow_market_delete = ''on'')';
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return null;
+end;
+$$;
+
+drop trigger if exists invest_track_asset_map_guard on public.invest_track_asset_map;
+create trigger invest_track_asset_map_guard
+  before update or delete on public.invest_track_asset_map
+  for each row execute function public.invest_track_asset_map_guard();
+
+drop trigger if exists invest_track_asset_map_no_truncate on public.invest_track_asset_map;
+create trigger invest_track_asset_map_no_truncate
+  before truncate on public.invest_track_asset_map
+  for each statement execute function public.invest_track_asset_map_guard();
+
+-- Consenso: UPDATE, DELETE e TRUNCATE bloqueados para todos os papeis (mesma liberacao).
 create or replace function public.invest_track_consensus_snapshot_guard()
 returns trigger language plpgsql set search_path = '' as $$
 begin

@@ -13,9 +13,12 @@ function fakeFetch() {
   const calls = []
   const fn = async (url, options) => {
     calls.push({ url, options })
-    // Igual ao PostgREST real: POST com return=minimal = 201 sem corpo (json() lanca).
+    // Igual ao PostgREST real: POST com return=minimal = 201 sem corpo (json() lanca);
+    // com return=representation devolve so as linhas inseridas.
     const post = options.method === 'POST'
-    return { ok: true, status: post ? 201 : 200, json: async () => { if (post) throw new SyntaxError('Unexpected end of JSON input'); return [] }, text: async () => (post ? '' : '[]') }
+    const repr = post && /return=representation/.test(options.headers?.Prefer || '')
+    const body = !post ? '[]' : repr ? JSON.stringify([...new Set(JSON.parse(options.body).map((r) => r.entry_id))].map((entry_id) => ({ entry_id }))) : ''
+    return { ok: true, status: post ? 201 : 200, json: async () => { if (!body) throw new SyntaxError('Unexpected end of JSON input'); return JSON.parse(body) }, text: async () => body }
   }
   return { fn, calls }
 }
@@ -57,10 +60,12 @@ test('insercao idempotente: ignora duplicados, nunca sobrescreve', async () => {
   const { fn, calls } = fakeFetch()
   const store = createDecisionHistoryStore({ url: 'https://x.supabase.co', serviceKey: 'k', fetchImpl: fn })
   const r = await store.insert('user-A', [entry(), entry()])
-  assert.equal(r.inserted, 2)
+  // Dois envios do mesmo id: o banco insere um; os dois contam como aceitos.
+  assert.equal(r.inserted, 1)
+  assert.equal(r.accepted.length, 2)
   assert.equal(calls[0].options.method, 'POST')
-  assert.match(calls[0].url, /on_conflict=user_id,entry_id/)
-  assert.match(calls[0].options.headers.Prefer, /ignore-duplicates/)
+  assert.match(calls[0].url, /on_conflict=user_id,entry_id&select=entry_id/)
+  assert.match(calls[0].options.headers.Prefer, /ignore-duplicates,return=representation/)
 })
 
 test('validacao: descarta decisao, contexto, ticker ou data invalidos e snapshot grande demais', () => {

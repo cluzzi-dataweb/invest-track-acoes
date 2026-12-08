@@ -4,21 +4,32 @@
 // (lib/evaluation.js -> lib/engine.js) e grava no historico de decisoes, sem duplicar
 // (ids deterministicos + ignore-duplicates no banco).
 //
-// Execucoes: a primeira grava so ativos com fechamento confirmado; a final (final=true)
-// grava todos, inclusive DADOS INSUFICIENTES. Rodar de novo e seguro (idempotente).
-// Orcamento de tempo: para entre contas e marca "parcial"; a proxima execucao continua.
-// Pronto para a F2: dados extras por ativo entram em loadMarket sem mudar o fluxo.
+// Execucoes (Vercel Cron, dias uteis, BRT): 18:30 grava so ativos com fechamento confirmado;
+// 20:30 (final) grava todos, inclusive DADOS INSUFICIENTES; 22:30 (final) so recupera o que
+// faltou. Rodar de novo e seguro (idempotente).
+// Progresso por pregao: conta concluida nao e refeita; contas pendentes vao primeiro e so
+// os ativos delas sao baixados. Orcamento de tempo esgotado = "parcial"; a proxima continua.
+// Contas de teste (dominios reservados) ficam de fora (server/accountFilter.js).
 
-import { sessionInfo, SESSION_STATE } from '../lib/b3Calendar.js'
+import { createHash } from 'node:crypto'
+import { sessionInfo, SESSION_STATE, lastCompletedSession, tradingDaysBetween } from '../lib/b3Calendar.js'
 import { recordDecisions, lastProtectionByTicker, priceBasisFor, PRICE_BASIS } from '../lib/decisionHistory.js'
 import { positionRow, evaluatePositions, evaluateWatch, marketSnapshot, engineParamsFor, dateFormatter, normalizeTicker } from '../lib/evaluation.js'
 import { consensusRows } from './marketDataStore.js'
+import { isTestAccountEmail } from './accountFilter.js'
 
 export const DAILY_EVAL_STATUS_KEY = 'system:daily-eval'
 // Medido em Postgres (tabela + indices), ver supabase/ROLLOUT-decision-history.md.
 export const BYTES_PER_HISTORY_ROW = 1116
+// Janela de historico lida por conta: o bastante para a ultima decisao de cada ativo
+// (toda execucao final grava uma avaliacao periodica por ativo) sem crescer com os anos.
+export const HISTORY_WINDOW_DAYS = 120
+// Sessao "devida": a final (20:30) e a recuperacao (22:30) ja deveriam ter rodado.
+const DUE_AFTER_CLOSE_MS = 5 * 3600000
 const MAX_ERRORS = 10
 const HISTORY_PAGES = 5
+
+const accountKey = (userId) => createHash('sha256').update(String(userId)).digest('hex').slice(0, 12)
 
 function tickersOf(data) {
   const out = new Set()
@@ -28,14 +39,28 @@ function tickersOf(data) {
   return out
 }
 
-async function recentHistory(store, userId) {
+// Ultimos HISTORY_WINDOW_DAYS dias. Ativo sem "mudanca" na janela herda a decisao vigente
+// da avaliacao periodica mais recente (marcador so em memoria, nunca gravado), para nao
+// registrar uma mudanca que nao houve.
+export async function recentHistory(store, userId, nowMs) {
+  const since = new Date(nowMs - HISTORY_WINDOW_DAYS * 86400000).toISOString()
   let entries = []
   let before = null
   for (let page = 0; page < HISTORY_PAGES; page += 1) {
-    const res = await store.list(userId, { limit: 1000, ...(before ? { before } : {}) })
+    const res = await store.list(userId, { since, limit: 1000, ...(before ? { before } : {}) })
     entries = entries.concat(res.entries || [])
     before = res.nextBefore
     if (!before) break
+  }
+  const hasChange = new Set(entries.filter((e) => (e.kind || 'change') === 'change').map((e) => e.ticker))
+  const latestPeriodic = new Map()
+  for (const e of entries) {
+    if (e.kind !== 'periodic' || hasChange.has(e.ticker)) continue
+    const cur = latestPeriodic.get(e.ticker)
+    if (!cur || String(e.at) > String(cur.at)) latestPeriodic.set(e.ticker, e)
+  }
+  for (const e of latestPeriodic.values()) {
+    entries.push({ ...e, id: `vigente:${e.id}`, kind: 'change', eventKey: null })
   }
   return entries
 }
@@ -63,6 +88,7 @@ export function buildEvaluations(data, market, nowMs, history) {
     previousProtection: (t) => (protections[t] ? { protections: protections[t].protections, at: fmt(protections[t].at) } : null),
     fmt,
     params,
+    registry: (t) => market.get(t)?.registry || null,
   })
   const extraFor = (quoteState, quote, pnlPct) => ({
     price: quoteState?.price,
@@ -78,13 +104,32 @@ export function buildEvaluations(data, market, nowMs, history) {
     seen.add(ticker)
     const m = market.get(ticker) || {}
     const snap = marketSnapshot({ quote: m.quote, history: m.history, splits: m.splits }, nowMs)
-    const result = evaluateWatch({ ticker, quoteState: snap.quoteState, quote: m.quote || null, market: snap, analyst: m.analyst || { available: false } }, { fmt, params })
+    const result = evaluateWatch({ ticker, quoteState: snap.quoteState, quote: m.quote || null, market: snap, analyst: m.analyst || { available: false } }, { fmt, params, registry: (t) => market.get(t)?.registry || null })
     out.push({ ticker, context: result.context, result, extra: extraFor(snap.quoteState, m.quote, undefined) })
   }
   return { evaluations: out, paramsId: params.paramsId || null }
 }
 
-export function createDailyEvaluation({ listAccounts, loadMarket, store, readStatus, writeStatus, consensus = null, enabled = () => true, now = () => Date.now(), budgetMs = 45000, log = () => {} }) {
+// Situacao da rotina para monitoramento (health e app): ok | pendente | atrasado | sem-registros | desligado.
+export function dailyEvalHealth(status, nowMs) {
+  if (!status) return { state: 'desconhecido', missedSessions: null, dueSession: null }
+  if (status.lastStatus === 'desligado') return { state: 'desligado', missedSessions: null, dueSession: null }
+  const due = lastCompletedSession(nowMs - DUE_AFTER_CLOSE_MS)?.dateKey || null
+  const done = status.lastFinalSession || null
+  if (due && (!done || done < due)) {
+    return { state: 'atrasado', missedSessions: done ? tradingDaysBetween(done, due) : null, dueSession: due }
+  }
+  if (done && status.lastFinalAccounts > 0 && status.lastFinalTickers > 0 && status.lastFinalSessionRecorded === 0) {
+    return { state: 'sem-registros', missedSessions: 0, dueSession: due }
+  }
+  return { state: 'ok', missedSessions: 0, dueSession: due }
+}
+
+export function createDailyEvaluation({
+  listAccounts, loadMarket, store, readStatus, writeStatus, consensus = null,
+  enabled = () => true, now = () => Date.now(), budgetMs = 45000, log = () => {},
+  isExcluded = (acc) => !acc.email || isTestAccountEmail(acc.email),
+}) {
   return async function runDailyEvaluation({ final = false } = {}) {
     const startedMs = now()
     const nowIso = new Date(startedMs).toISOString()
@@ -96,13 +141,21 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
       lastStatus: 'ok',
       sessionKey: null,
       accounts: 0,
+      accountsSkipped: 0,
+      accountsProcessed: 0,
+      accountsRemaining: 0,
       tickers: 0,
       recorded: 0,
+      duplicates: 0,
       changes: 0,
       deferred: 0,
       errors: [],
+      consensusRecorded: undefined,
+      consensusError: undefined,
     }
     const save = async () => {
+      status.durationMs = now() - startedMs
+      status.budgetUsedPct = Math.round((status.durationMs / budgetMs) * 100)
       try { await writeStatus(status) } catch (error) { log(error) }
       return status
     }
@@ -119,44 +172,68 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
       return save()
     }
     status.sessionKey = info.dateKey
+    const progress = previous.progress?.sessionKey === info.dateKey
+      ? { ...previous.progress, initialDone: [...(previous.progress.initialDone || [])], finalDone: [...(previous.progress.finalDone || [])] }
+      : { sessionKey: info.dateKey, initialDone: [], finalDone: [], recorded: 0 }
+    const done = new Set(final ? progress.finalDone : [...progress.initialDone, ...progress.finalDone])
 
     try {
-      const accounts = await listAccounts()
-      const tickers = new Set()
-      for (const acc of accounts) for (const t of tickersOf(acc.data)) tickers.add(t)
+      const all = await listAccounts()
+      const accounts = all.filter((a) => !isExcluded(a))
+      status.accountsSkipped = all.length - accounts.length
       status.accounts = accounts.length
+      // Pendentes primeiro (as ja concluidas neste pregao nao sao refeitas).
+      const pending = accounts.filter((a) => !done.has(accountKey(a.userId)))
+      status.accountsRemaining = pending.length
+      const tickers = new Set()
+      for (const acc of pending) for (const t of tickersOf(acc.data)) tickers.add(t)
       status.tickers = tickers.size
-      const market = await loadMarket([...tickers])
-      // F2A: retrato do consenso do pregao (mesmos dados ja baixados; so na execucao final).
-      if (final && consensus) {
+      const market = pending.length ? await loadMarket([...tickers]) : new Map()
+
+      // F2A: retrato do consenso do pregao (mesmos dados ja baixados). Duplicado e ignorado.
+      if (consensus && pending.length) {
         try {
-          status.consensusRecorded = await consensus.insertConsensus(consensusRows(market, info.dateKey, nowIso))
-          status.consensusError = null
+          const r = await consensus.insertConsensus(consensusRows(market, info.dateKey, nowIso))
+          status.consensusRecorded = typeof r === 'number' ? r : r.sent
+          status.consensusError = r?.failed?.length ? `recusados: ${r.failed.slice(0, 10).join(', ')}` : null
         } catch (error) {
           status.consensusError = String(error?.message || error).slice(0, 160)
           log(error)
         }
       }
 
-      for (const acc of accounts) {
+      for (const acc of pending) {
         if (now() - startedMs > budgetMs) {
           status.lastStatus = 'parcial'
           status.errors.push('tempo esgotado: proxima execucao continua')
           break
         }
         try {
-          const history = await recentHistory(store, acc.userId)
+          const history = await recentHistory(store, acc.userId, startedMs)
           const { evaluations, paramsId } = buildEvaluations(acc.data, market, startedMs, history)
           // Execucao inicial: so fechamento confirmado; o resto fica para a final.
           const ready = final ? evaluations : evaluations.filter((e) => priceBasisFor(e.extra.quoteStatus) === PRICE_BASIS.CLOSE)
-          status.deferred += evaluations.length - ready.length
+          const deferred = evaluations.length - ready.length
+          status.deferred += deferred
           const { added } = recordDecisions(history, ready, { nowIso, sessionKey: info.dateKey, paramsId })
-          for (let i = 0; i < added.length; i += 200) await store.insert(acc.userId, added.slice(i, i + 200))
-          status.recorded += added.length
+          for (let i = 0; i < added.length; i += 200) {
+            const r = await store.insert(acc.userId, added.slice(i, i + 200))
+            const ins = Number.isFinite(r?.inserted) ? r.inserted : added.slice(i, i + 200).length
+            status.recorded += ins
+            status.duplicates += Number.isFinite(r?.duplicates) ? r.duplicates : 0
+          }
           status.changes += added.filter((e) => e.kind === 'change').length
+          const key = accountKey(acc.userId)
+          if (final) progress.finalDone.push(key)
+          else {
+            progress.initialDone.push(key)
+            if (deferred === 0) progress.finalDone.push(key) // nada ficou para a final
+          }
+          status.accountsProcessed += 1
+          status.accountsRemaining -= 1
         } catch (error) {
           status.lastStatus = 'parcial'
-          if (status.errors.length < MAX_ERRORS) status.errors.push(`conta ${String(acc.userId).slice(0, 8)}: ${String(error?.message || error).slice(0, 160)}`)
+          if (status.errors.length < MAX_ERRORS) status.errors.push(`conta ${accountKey(acc.userId).slice(0, 8)}: ${String(error?.message || error).slice(0, 160)}`)
           log(error)
         }
       }
@@ -166,10 +243,20 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
       log(error)
     }
 
+    progress.recorded = (progress.recorded || 0) + status.recorded
+    progress.tickers = Math.max(progress.tickers || 0, status.tickers)
+    status.progress = progress
+    status.sessionRecorded = progress.recorded
     if (status.lastStatus === 'ok') {
       status.lastSuccessAt = nowIso
       status.lastSuccessSession = info.dateKey
       status.lastSuccessFinal = final
+      if (final) {
+        status.lastFinalSession = info.dateKey
+        status.lastFinalAccounts = status.accounts
+        status.lastFinalTickers = progress.tickers
+        status.lastFinalSessionRecorded = progress.recorded
+      }
     }
     // Crescimento do historico (todas as contas): contagem + estimativa em MB.
     if (typeof store.count === 'function') {
@@ -181,7 +268,7 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
         }
       } catch (error) { log(error) }
     }
-    status.durationMs = now() - startedMs
+    status.health = dailyEvalHealth(status, startedMs)
     return save()
   }
 }

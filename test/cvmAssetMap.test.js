@@ -103,3 +103,41 @@ test('classifyAssetType: sufixo 11 nunca decide sozinho', () => {
   assert.equal(classifyAssetType({ ticker: 'TAEE11', cvm: unit, quoteType: 'ETF' }).type, 'desconhecido')
   assert.deepEqual(Object.values(classifyAssetType({ ticker: 'AAPL34' })).slice(0, 2), ['bdr', 'indicativo'])
 })
+
+test('evidencia: fim de negociacao antigo sem fim de listagem e dado inconsistente; linha ativa prevalece', async () => {
+  const { closingFromFca } = await import('../server/cvmAssetMap.js')
+  assert.equal(closingFromFca({ Data_Referencia: '2026-01-01', Data_Fim_Negociacao: '2021-09-10' }).closed, false) // RAIZ4
+  assert.equal(closingFromFca({ Data_Referencia: '2026-01-01', Data_Fim_Negociacao: '2025-09-22' }).closed, true) // BRFS3
+  assert.equal(closingFromFca({ Data_Referencia: '2026-01-01', Data_Fim_Negociacao: '2021-01-01', Data_Fim_Listagem: '2026-01-02' }).closed, true)
+  const rows = parseCvmCsv([
+    'CNPJ_Companhia;Data_Referencia;Versao;Nome_Empresarial;Valor_Mobiliario;Codigo_Negociacao;Data_Fim_Negociacao;Data_Fim_Listagem',
+    '01.000.000/0001-01;2026-01-01;1;X;Ações Ordinárias;MIXD3;2021-01-01;2021-01-01',
+    '01.000.000/0001-01;2026-01-01;1;X;Ações Ordinárias;MIXD3;;',
+  ].join('\n'))
+  assert.equal(buildEquityMap(rows).get('MIXD3').status, 'ativo')
+})
+
+test('evidencia: Categoria B encerra; negociacao encerrada aponta codigo da mesma classe; FII atrasado so ganha nota', async () => {
+  const { buildEquityRegistry, buildCompanyStatus } = await import('../server/cvmAssetMap.js')
+  const H = 'CNPJ_Companhia;Data_Referencia;Versao;Nome_Empresarial;Valor_Mobiliario;Codigo_Negociacao;Data_Fim_Negociacao;Data_Fim_Listagem'
+  const current = parseCvmCsv([H,
+    '02.000.000/0001-02;2026-01-01;1;COPEL;Ações Preferenciais;CPLE6;2025-11-10;2025-11-10',
+    '02.000.000/0001-02;2026-01-01;1;COPEL;Ações Ordinárias;CPLE3;;',
+    '03.000.000/0001-03;2026-01-01;1;SOBRA;Ações Ordinárias;IGTA3;;',
+  ].join('\n'))
+  const previous = [parseCvmCsv([H, '04.000.000/0001-04;2025-01-01;1;EDP;Ações Ordinárias;ENBR3;;'].join('\n'))]
+  const companies = buildCompanyStatus(parseCvmCsv('CNPJ_CIA;SIT;CATEG_REG;DT_INI_CATEG\n03.000.000/0001-03;ATIVO;Categoria B;2022-03-10\n04.000.000/0001-04;ATIVO;Categoria B;2023-08-21\n02.000.000/0001-02;ATIVO;Categoria A;'))
+  const reg = buildEquityRegistry({ current, previous, companies })
+  assert.deepEqual([reg.get('CPLE6').status, reg.get('CPLE6').successors], ['encerrado', ['CPLE3']])
+  assert.equal(reg.get('CPLE3').status, 'ativo')
+  assert.equal(reg.get('IGTA3').status, 'encerrado')
+  assert.match(reg.get('ENBR3').note, /Categoria B da CVM desde 2023-08-21/)
+  const fii = buildFiiMap(parseCvmCsv([
+    'CNPJ_Fundo_Classe;Data_Referencia;Nome_Fundo_Classe;Codigo_ISIN',
+    '05.000.000/0001-05;2026-10-01;REF;BRREFFCTF001',
+    '06.000.000/0001-06;2026-05-01;ATRASADO;BRATRSCTF001',
+    '07.000.000/0001-07;2025-08-01;PARADO;BRPARDCTF001',
+  ].join('\n')))
+  assert.deepEqual([fii.get('ATRS11').status, fii.get('ATRS11').note], ['ativo', 'Ultimo informe mensal na CVM: 2026-05 (entrega atrasada)'])
+  assert.equal(fii.get('PARD11').status, 'sem-registro-atual')
+})
