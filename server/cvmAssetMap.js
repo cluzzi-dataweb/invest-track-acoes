@@ -122,7 +122,7 @@ export function buildEquityMap(rows) {
       status: closing.closed ? 'encerrado' : 'ativo',
       note: closing.note,
       successors: [],
-      referenceDate: r.Data_Referencia || null, publishedAt: null, source: 'cvm-fca',
+      referenceDate: r.Data_Referencia || null, sourceVersion: best.v || null, publishedAt: null, source: 'cvm-fca',
     }
     const prev = byTicker.get(ticker)
     if (!prev) byTicker.set(ticker, entry)
@@ -151,9 +151,9 @@ export function buildFiiMap(rows) {
     const ref = r.Data_Referencia || ''
     if (ref > globalLatest) globalLatest = ref
     const cur = byPrefix.get(m[1])
-    const fund = { name: r.Nome_Fundo_Classe || null, publishedAt: /^\d{4}-\d{2}-\d{2}$/.test(r.Data_Entrega || '') ? r.Data_Entrega : null }
+    const fund = { name: r.Nome_Fundo_Classe || null, version: Number(r.Versao) || null, publishedAt: /^\d{4}-\d{2}-\d{2}$/.test(r.Data_Entrega || '') ? r.Data_Entrega : null }
     if (!cur || ref > cur.ref) byPrefix.set(m[1], { ref, funds: new Map([[cnpj, fund]]) })
-    else if (ref === cur.ref && !cur.funds.has(cnpj)) cur.funds.set(cnpj, fund)
+    else if (ref === cur.ref && (!cur.funds.has(cnpj) || (fund.version || 0) > (cur.funds.get(cnpj).version || 0))) cur.funds.set(cnpj, fund) // reapresentacao: maior versao
   }
   const out = new Map()
   for (const [prefix, { ref, funds }] of byPrefix) {
@@ -170,7 +170,7 @@ export function buildFiiMap(rows) {
           : gap > FII_LATE_MONTHS ? `Ultimo informe mensal na CVM: ${ref.slice(0, 7)} (entrega atrasada)` : null,
       successors: [],
       candidates: unique ? undefined : [...funds.keys()],
-      referenceDate: ref || null, publishedAt: fund.publishedAt, source: 'cvm-fii-mensal',
+      referenceDate: ref || null, sourceVersion: fund.version || null, publishedAt: fund.publishedAt, source: 'cvm-fii-mensal',
     })
   }
   return out
@@ -267,7 +267,9 @@ export function applyTickerEvents(map, events) {
       status: 'encerrado',
       successors: ev.successors,
       note: [e?.note, `${ev.note} Fonte: ${ev.sourceUrl}`].filter(Boolean).join(" | "),
-      referenceDate: ev.date,
+      // Nunca mais antiga que a linha da CVM (o trigger ignora data que regride).
+      referenceDate: e?.referenceDate && e.referenceDate > ev.date ? e.referenceDate : ev.date,
+      sourceVersion: e?.sourceVersion ?? null,
       publishedAt: null,
       source: e ? e.source : 'curadoria',
     })

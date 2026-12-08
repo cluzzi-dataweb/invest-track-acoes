@@ -10,6 +10,7 @@
 //   linhas nunca sao apagadas pelo batch.
 import { applyTickerEvents, buildCompanyStatus, buildEquityRegistry, buildFiiMap, mergeAssetMaps, parseCvmCsv, readZipEntries } from './cvmAssetMap.js'
 import { TICKER_EVENTS } from './tickerEvents.js'
+import { brtDateKey } from '../lib/b3Calendar.js'
 
 export function isMarketDataEnabled(env = process.env) {
   return String(env.MARKET_DATA_ENABLED ?? '').trim() === '1'
@@ -20,14 +21,17 @@ const positive = (v) => (Number.isFinite(v) && v > 0 ? v : null)
 const CONSENSUS_TICKER = /^[A-Z0-9]{1,16}$/
 
 // Linha valida pelas mesmas regras da tabela (um registro ruim nao derruba o lote).
-export function consensusRows(market, sessionKey, fetchedAtIso) {
+// fetched_at = momento REAL da busca (o dado pode vir do cache da API). So vale como retrato
+// do pregao se foi coletado no proprio dia (BRT); senao fica para a recuperacao.
+export function consensusRows(market, sessionKey) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(sessionKey || ''))) return []
-  if (!Number.isFinite(Date.parse(String(fetchedAtIso || '')))) return []
   const rows = []
   for (const [ticker, entry] of market) {
     const a = entry?.analyst
     if (!CONSENSUS_TICKER.test(String(ticker))) continue
     if (!a || a.stale || !positive(a.targetMean)) continue
+    const fetchedMs = Date.parse(String(entry.analystFetchedAt || ''))
+    if (!Number.isFinite(fetchedMs) || brtDateKey(fetchedMs) !== sessionKey) continue
     const analysts = Math.round(Number(a.analystsCount))
     if (!(analysts >= 1 && analysts <= 200)) continue
     const dist = a.distribution && typeof a.distribution === 'object' ? a.distribution : {}
@@ -41,10 +45,23 @@ export function consensusRows(market, sessionKey, fetchedAtIso) {
       recommendation: a.recommendationRaw ? String(a.recommendationRaw).slice(0, 30) : null,
       distribution: Object.fromEntries(Object.entries(dist).filter(([, v]) => Number.isFinite(Number(v))).slice(0, 10).map(([k, v]) => [String(k).slice(0, 20), Number(v)])),
       source: 'yahoo',
-      fetched_at: fetchedAtIso,
+      fetched_at: new Date(fetchedMs).toISOString(),
     })
   }
   return rows
+}
+
+// Tickers sem retrato valido do pregao que valem nova tentativa: falha de busca, dado de
+// cache antigo ou de outro dia. Sem cobertura de analistas (resposta valida, vazia) nao repete.
+export function consensusGaps(market, sessionKey, recorded) {
+  const ok = new Set(consensusRows(market, sessionKey).map((r) => r.ticker))
+  const gaps = []
+  for (const [ticker, entry] of market) {
+    if (ok.has(ticker) || recorded.has(ticker) || !CONSENSUS_TICKER.test(String(ticker))) continue
+    if (entry?.analystNoCoverage) continue
+    gaps.push(ticker)
+  }
+  return gaps
 }
 
 export function assetMapRows(map, fetchedAtIso) {
@@ -60,6 +77,7 @@ export function assetMapRows(map, fetchedAtIso) {
       note: v.note ? String(v.note).slice(0, 500) : null,
       source: v.source,
       reference_date: v.referenceDate || null,
+      source_version: Number.isInteger(v.sourceVersion) && v.sourceVersion > 0 ? v.sourceVersion : null,
       published_at: v.publishedAt || null,
       fetched_at: fetchedAtIso,
     })
@@ -103,7 +121,14 @@ export function createMarketDataStore({ url, serviceKey, fetchImpl = fetch } = {
         return { sent: rows.length - failed.length, failed }
       }
     },
-    upsertAssetMap: (rows) => post('invest_track_asset_map', 'ticker', 'merge-duplicates', rows),
+    // UMA requisicao = uma transacao no PostgREST: ou o cadastro inteiro e atualizado, ou nada
+    // (falha no meio nunca deixa o cadastro parcialmente atualizado). ~1.300 linhas, ~400 KB.
+    async upsertAssetMap(rows) {
+      if (!configured()) throw new Error('Banco em nuvem nao configurado.')
+      if (rows.length > 20000) throw new Error('cadastro grande demais para uma unica transacao')
+      await send('invest_track_asset_map', 'ticker', 'merge-duplicates', rows)
+      return rows.length
+    },
     async countAssetMap() {
       if (!configured()) return null
       const response = await fetchImpl(`${base}/rest/v1/invest_track_asset_map?select=ticker&status=eq.ativo&limit=1`, { method: 'HEAD', headers: headers({ Prefer: 'count=exact' }) })

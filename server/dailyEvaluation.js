@@ -16,6 +16,42 @@ import { sessionInfo, SESSION_STATE, lastCompletedSession, tradingDaysBetween } 
 import { recordDecisions, lastProtectionByTicker, priceBasisFor, PRICE_BASIS } from '../lib/decisionHistory.js'
 import { positionRow, evaluatePositions, evaluateWatch, marketSnapshot, engineParamsFor, dateFormatter, normalizeTicker } from '../lib/evaluation.js'
 import { consensusRows } from './marketDataStore.js'
+
+// Retrato do consenso do pregao (F2A). Nunca sobrescreve (chave ticker+pregao, ignore-duplicates)
+// e nunca usa dado coletado em outro dia. O que faltou na primeira coleta e buscado de novo,
+// direto na fonte, nas execucoes finais (20:30 e 22:30) enquanto houver tempo.
+async function recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft, log }) {
+  const recorded = new Set(progress.consensusDone || [])
+  const noCoverage = new Set(progress.consensusNoCoverage || [])
+  for (const [t, e] of market) if (e?.analystNoCoverage) noCoverage.add(t)
+  let rows = consensusRows(market, info.dateKey).filter((r) => !recorded.has(r.ticker))
+  const wanted = new Set()
+  for (const acc of accounts) for (const t of tickersOf(acc.data)) wanted.add(t)
+  let missing = [...wanted].filter((t) => !recorded.has(t) && !noCoverage.has(t) && !rows.some((r) => r.ticker === t))
+  if (final && missing.length && typeof consensus.loadAnalysts === 'function' && timeLeft() > 5000) {
+    try {
+      const fresh = await consensus.loadAnalysts(missing)
+      for (const [t, e] of fresh) if (e?.analystNoCoverage) noCoverage.add(t)
+      const more = consensusRows(fresh, info.dateKey)
+      rows = rows.concat(more)
+      status.consensusRetried = missing.length
+    } catch (error) { log(error) }
+    missing = [...wanted].filter((t) => !recorded.has(t) && !noCoverage.has(t) && !rows.some((r) => r.ticker === t))
+  }
+  try {
+    const r = rows.length ? await consensus.insertConsensus(rows) : { sent: 0, failed: [] }
+    const failed = new Set(r?.failed || [])
+    for (const row of rows) if (!failed.has(row.ticker)) recorded.add(row.ticker)
+    status.consensusRecorded = r?.sent ?? rows.length
+    status.consensusError = failed.size ? `recusados: ${[...failed].slice(0, 10).join(', ')}` : null
+  } catch (error) {
+    status.consensusError = String(error?.message || error).slice(0, 160)
+    log(error)
+  }
+  status.consensusMissing = missing.length
+  progress.consensusDone = [...recorded]
+  progress.consensusNoCoverage = [...noCoverage]
+}
 import { isTestAccountEmail } from './accountFilter.js'
 
 export const DAILY_EVAL_STATUS_KEY = 'system:daily-eval'
@@ -152,6 +188,8 @@ export function createDailyEvaluation({
       errors: [],
       consensusRecorded: undefined,
       consensusError: undefined,
+      consensusMissing: undefined,
+      consensusRetried: undefined,
     }
     const save = async () => {
       status.durationMs = now() - startedMs
@@ -176,10 +214,12 @@ export function createDailyEvaluation({
       ? { ...previous.progress, initialDone: [...(previous.progress.initialDone || [])], finalDone: [...(previous.progress.finalDone || [])] }
       : { sessionKey: info.dateKey, initialDone: [], finalDone: [], recorded: 0 }
     const done = new Set(final ? progress.finalDone : [...progress.initialDone, ...progress.finalDone])
+    let accounts = []
+    let market = new Map()
 
     try {
       const all = await listAccounts()
-      const accounts = all.filter((a) => !isExcluded(a))
+      accounts = all.filter((a) => !isExcluded(a))
       status.accountsSkipped = all.length - accounts.length
       status.accounts = accounts.length
       // Pendentes primeiro (as ja concluidas neste pregao nao sao refeitas).
@@ -188,19 +228,7 @@ export function createDailyEvaluation({
       const tickers = new Set()
       for (const acc of pending) for (const t of tickersOf(acc.data)) tickers.add(t)
       status.tickers = tickers.size
-      const market = pending.length ? await loadMarket([...tickers]) : new Map()
-
-      // F2A: retrato do consenso do pregao (mesmos dados ja baixados). Duplicado e ignorado.
-      if (consensus && pending.length) {
-        try {
-          const r = await consensus.insertConsensus(consensusRows(market, info.dateKey, nowIso))
-          status.consensusRecorded = typeof r === 'number' ? r : r.sent
-          status.consensusError = r?.failed?.length ? `recusados: ${r.failed.slice(0, 10).join(', ')}` : null
-        } catch (error) {
-          status.consensusError = String(error?.message || error).slice(0, 160)
-          log(error)
-        }
-      }
+      market = pending.length ? await loadMarket([...tickers]) : new Map()
 
       for (const acc of pending) {
         if (now() - startedMs > budgetMs) {
@@ -243,6 +271,10 @@ export function createDailyEvaluation({
       log(error)
     }
 
+    // Consenso depois das decisoes (prioridade): usa o que ja foi baixado; recupera faltas.
+    if (consensus && status.lastStatus !== 'erro') {
+      await recordConsensus({ consensus, market, accounts, progress, status, info, final, timeLeft: () => budgetMs - (now() - startedMs), log })
+    }
     progress.recorded = (progress.recorded || 0) + status.recorded
     progress.tickers = Math.max(progress.tickers || 0, status.tickers)
     status.progress = progress

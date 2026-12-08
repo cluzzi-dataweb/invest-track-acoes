@@ -86,6 +86,30 @@ const CLOUD_PING_TTL_MS = 30000
 
 // Avaliacao diaria (Vercel Cron, vercel.json). Dados de mercado: as mesmas funcoes das
 // rotas /api/market/*, uma busca por ativo para todas as contas.
+// Recuperacao do consenso: busca direto na fonte (sem o cache da API), 4 em paralelo.
+async function loadAnalystsFresh(tickers) {
+  const out = new Map()
+  const queue = [...tickers]
+  const worker = async () => {
+    while (queue.length) {
+      const t = queue.shift()
+      const entry = {}
+      try {
+        const c = await analystSource.fetchAnalystConsensus(t)
+        if (c.available && !c.stale) {
+          entry.analyst = analystFromApi({ ...c, recommendation: mapRecommendation(c.recommendationRaw, c.distribution) }, t)
+          entry.analystFetchedAt = c.fetchedAt || null
+        } else if (!c.available && !c.error) {
+          entry.analystNoCoverage = true
+        }
+      } catch {}
+      out.set(t, entry)
+    }
+  }
+  await Promise.all([1, 2, 3, 4].map(worker))
+  return out
+}
+
 async function loadMarketForEvaluation(tickers) {
   const market = new Map(tickers.map((t) => [t, {}]))
   try {
@@ -108,7 +132,12 @@ async function loadMarketForEvaluation(tickers) {
       } catch {}
       try {
         const a = await getAnalystConsensusByTicker(t)
-        if (a?.available) entry.analyst = analystFromApi(a, t)
+        if (a?.available) {
+          entry.analyst = analystFromApi(a, t)
+          entry.analystFetchedAt = a.fetchedAt || null // momento real da busca (pode ser do cache)
+        } else if (a && !a.failed) {
+          entry.analystNoCoverage = true
+        }
       } catch {}
     }
   }
@@ -142,7 +171,9 @@ const runDailyEvaluation = createDailyEvaluation({
   loadMarket: loadMarketForEvaluation,
   store: decisionHistoryStore,
   // F2A: so depois da migration 20261209 e com MARKET_DATA_ENABLED=1.
-  consensus: isMarketDataEnabled() && marketDataStore.configured() ? marketDataStore : null,
+  consensus: isMarketDataEnabled() && marketDataStore.configured()
+    ? { insertConsensus: (rows) => marketDataStore.insertConsensus(rows), loadAnalysts: loadAnalystsFresh }
+    : null,
   readStatus: async () => (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null,
   writeStatus: (status) => writeCloudDataByUserId(DAILY_EVAL_STATUS_KEY, status),
   enabled: () => isCloudDatabaseConfigured() && isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
@@ -581,6 +612,8 @@ async function getAnalystConsensusByTicker(ticker) {
     available: consensus.available,
     stale: consensus.stale,
     fetchedAt: consensus.fetchedAt ?? null,
+    // true = a busca falhou (diferente de "sem cobertura de analistas").
+    failed: Boolean(consensus.error),
     source: 'yahoo',
   }
 

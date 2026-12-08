@@ -26,6 +26,10 @@ select 'funcoes com search_path fixo', count(*) = 2
    and p.proname in ('invest_track_asset_map_guard', 'invest_track_consensus_snapshot_guard')
    and array_to_string(p.proconfig, ',') like '%search_path=%'
 union all
+select 'coluna source_version (versao do documento CVM)', count(*) = 1
+  from information_schema.columns
+ where table_schema = 'public' and table_name = 'invest_track_asset_map' and column_name = 'source_version'
+union all
 select 'tabelas novas vazias (antes do primeiro batch)',
        (select count(*) from public.invest_track_asset_map) = 0
        and (select count(*) from public.invest_track_consensus_snapshot) = 0;

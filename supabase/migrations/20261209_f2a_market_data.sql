@@ -31,6 +31,11 @@ create table if not exists public.invest_track_asset_map (
   check (status <> 'ambiguo' or cnpj is null)
 );
 create index if not exists invest_track_asset_map_cnpj_idx on public.invest_track_asset_map (cnpj);
+-- Versao do documento na CVM (reapresentacao). Com a mesma data de referencia, versao menor
+-- nunca sobrescreve a maior. "add column if not exists": este arquivo tambem atualiza uma
+-- aplicacao anterior dele mesmo, sem perder dados.
+alter table public.invest_track_asset_map add column if not exists source_version integer
+  check (source_version is null or source_version > 0);
 
 -- 2) Retrato diario do consenso dos analistas (um por ticker e pregao), coletado pela rotina
 --    diaria. E a foto do consenso no dia da coleta, NAO uma recomendacao publicada naquele dia
@@ -64,7 +69,12 @@ create or replace function public.invest_track_asset_map_guard()
 returns trigger language plpgsql set search_path = '' as $$
 begin
   if tg_op = 'UPDATE' then
-    if old.reference_date is not null and (new.reference_date is null or new.reference_date < old.reference_date) then
+    -- Arquivo mais antigo (data menor) ou reapresentacao anterior (mesma data, versao menor): ignorado.
+    if old.reference_date is not null and (
+         new.reference_date is null
+         or new.reference_date < old.reference_date
+         or (new.reference_date = old.reference_date and coalesce(new.source_version, 0) < coalesce(old.source_version, 0))
+       ) then
       return null;
     end if;
     new.updated_at := now();

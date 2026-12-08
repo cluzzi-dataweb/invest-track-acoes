@@ -58,6 +58,8 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - No dev, `fetchApiJson` tenta 3333 e depois a origem: so cai para o proximo endereco em falha de rede (resposta HTTP e a resposta). Logo apos editar `server/`, a 3333 reinicia (--watch) e as primeiras chamadas falham.
 - PostgREST com `return=minimal` responde 201 SEM corpo: ler `text()` antes de interpretar. Mock de Supabase deve imitar isso (201 vazio, `json()` lancando); mock "bonzinho" escondeu um 503 em producao.
 - PostgREST: `return=representation` + `select=<pk>` com ignore-duplicates devolve SO as linhas inseridas (inserido x ja existente). Paginacao por horario perde empates: usar cursor (horario, id) com `or=(col.lt."v",and(col.eq."v",id.lt."w"))` (valores entre aspas).
+- Lote que precisa ser tudo-ou-nada (cadastro) vai num POST so: um POST e uma transacao; dividir em lotes deixa estado parcial. Migration ja aplicada evolui com `add column if not exists` no mesmo arquivo (reexecutar atualiza sem perder dados).
+- Retrato diario (consenso): data de coleta = `fetchedAt` real do cache, aceito so se for do mesmo pregao; falha vira lacuna recoletada no proximo horario, nunca preenchida com dado antigo nem sobrescrita.
 - `git add -A` pega `server/data/users*.json` do servidor local (contas de teste): ja no .gitignore; conferir `git status` antes do commit.
 - Regex com barra invertida ou crases dentro de `node -e` no bash perde escapes em silencio (`/^\d{4}/` virou `/^d{4}/`). Usar Edit ou script em arquivo.
 
