@@ -19,6 +19,8 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - Calendario B3: 2026 oficial; outros anos estimados (`calendarEstimated`), mostrar como tal.
 - Trailing: maxima so e usada com meta valida (`isTrailingReliable`). `createdAt` e data PRESUMIDA: nunca corrige maxima sozinho (vira revisao). Meta e audit sincronizam na nuvem.
 - Peso com cotacoes faltando e limite superior (`≤`): aporte bloqueado ate confirmar.
+- Tipo do ativo (F2A, `server/assetType.js`): CVM confirma, Yahoo `quoteType` so indica; sufixo "11" nunca decide (TAEE11 unit, BOVA11 ETF, MXRF11 FII). Ticker ausente da CVM do ano (renomeado/incorporado) fica `desconhecido`. FII por prefixo de ISIN tem ~10 prefixos com 2+ CNPJs: `ambiguo`, sem CNPJ.
+- Consenso `stale` (last-good) nunca e gravado como retrato do pregao.
 
 ## Mudancas que quebram em silencio
 - Versao unica: `APP_VERSION` (app.js) = `data-app-version` = todo `?v=` e import map do index.html. Lib nova: import map + shim `window.X` + `vercel.json` builds. `test/versioning.test.js` cobre.
@@ -54,6 +56,7 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 ## Armadilhas de ferramenta
 - A ferramenta Bash remove barras invertidas ate em heredoc com 'EOF': JSON/regex/Markdown com barra invertida vai por arquivo escrito com Write/Edit. `sed -i` e Edit podem trocar CRLF por LF: renormalizar e conferir com `file`.
 - No dev, `fetchApiJson` tenta 3333 e depois a origem: so cai para o proximo endereco em falha de rede (resposta HTTP e a resposta). Logo apos editar `server/`, a 3333 reinicia (--watch) e as primeiras chamadas falham.
+- PostgREST com `return=minimal` responde 201 SEM corpo: ler `text()` antes de interpretar. Mock de Supabase deve imitar isso (201 vazio, `json()` lancando); mock "bonzinho" escondeu um 503 em producao.
 - `git add -A` pega `server/data/users*.json` do servidor local (contas de teste): ja no .gitignore; conferir `git status` antes do commit.
 - Regex com barra invertida ou crases dentro de `node -e` no bash perde escapes em silencio (`/^\d{4}/` virou `/^d{4}/`). Usar Edit ou script em arquivo.
 

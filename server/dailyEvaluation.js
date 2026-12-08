@@ -12,6 +12,7 @@
 import { sessionInfo, SESSION_STATE } from '../lib/b3Calendar.js'
 import { recordDecisions, lastProtectionByTicker, priceBasisFor, PRICE_BASIS } from '../lib/decisionHistory.js'
 import { positionRow, evaluatePositions, evaluateWatch, marketSnapshot, engineParamsFor, dateFormatter, normalizeTicker } from '../lib/evaluation.js'
+import { consensusRows } from './marketDataStore.js'
 
 export const DAILY_EVAL_STATUS_KEY = 'system:daily-eval'
 // Medido em Postgres (tabela + indices), ver supabase/ROLLOUT-decision-history.md.
@@ -83,7 +84,7 @@ export function buildEvaluations(data, market, nowMs, history) {
   return { evaluations: out, paramsId: params.paramsId || null }
 }
 
-export function createDailyEvaluation({ listAccounts, loadMarket, store, readStatus, writeStatus, enabled = () => true, now = () => Date.now(), budgetMs = 45000, log = () => {} }) {
+export function createDailyEvaluation({ listAccounts, loadMarket, store, readStatus, writeStatus, consensus = null, enabled = () => true, now = () => Date.now(), budgetMs = 45000, log = () => {} }) {
   return async function runDailyEvaluation({ final = false } = {}) {
     const startedMs = now()
     const nowIso = new Date(startedMs).toISOString()
@@ -126,6 +127,16 @@ export function createDailyEvaluation({ listAccounts, loadMarket, store, readSta
       status.accounts = accounts.length
       status.tickers = tickers.size
       const market = await loadMarket([...tickers])
+      // F2A: retrato do consenso do pregao (mesmos dados ja baixados; so na execucao final).
+      if (final && consensus) {
+        try {
+          status.consensusRecorded = await consensus.insertConsensus(consensusRows(market, info.dateKey, nowIso))
+          status.consensusError = null
+        } catch (error) {
+          status.consensusError = String(error?.message || error).slice(0, 160)
+          log(error)
+        }
+      }
 
       for (const acc of accounts) {
         if (now() - startedMs > budgetMs) {

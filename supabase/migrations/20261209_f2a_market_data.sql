@@ -1,0 +1,77 @@
+-- F2A: dados de mercado compartilhados (nao sao dados de usuario). APLICAR SOMENTE COM AUTORIZACAO.
+-- Cria duas tabelas novas e uma funcao; nao altera nenhuma tabela existente.
+-- Rollback: 20261209_f2a_market_data_rollback.sql. Codigo: server/marketDataStore.js.
+-- Ativacao no app: MARKET_DATA_ENABLED=1 (sem a variavel nada e gravado).
+--
+-- Acesso: so o backend (service role). RLS ligado e forcado, sem policies; anon e
+-- authenticated sem nenhum privilegio.
+
+-- 1) Mapa ticker -> emissor/tipo (CVM: FCA valor_mobiliario + informe mensal FII).
+--    Atualizado semanalmente por upsert. Ambiguo = mais de um CNPJ: fica sem CNPJ.
+create table if not exists public.invest_track_asset_map (
+  ticker         text        primary key check (ticker ~ '^[A-Z][A-Z0-9]{3}[0-9]{1,2}$'),
+  asset_type     text        not null check (asset_type in ('acao', 'unit', 'bdr', 'fii', 'etf', 'desconhecido')),
+  cnpj           text                 check (cnpj is null or cnpj ~ '^[0-9]{14}$'),
+  issuer_name    text                 check (issuer_name is null or char_length(issuer_name) <= 200),
+  status         text        not null check (status in ('ativo', 'encerrado', 'ambiguo')),
+  source         text        not null check (source in ('cvm-fca', 'cvm-fii-mensal')),
+  -- Data de referencia do documento na CVM (nao e a data da coleta).
+  reference_date date,
+  fetched_at     timestamptz not null,
+  updated_at     timestamptz not null default now(),
+  check (status <> 'ambiguo' or cnpj is null)
+);
+create index if not exists invest_track_asset_map_cnpj_idx on public.invest_track_asset_map (cnpj);
+
+-- 2) Retrato diario do consenso dos analistas (um por ticker e pregao).
+--    Base para a "revisao do preco-alvo ao longo do tempo". Registro imutavel.
+create table if not exists public.invest_track_consensus_snapshot (
+  ticker         text        not null check (ticker ~ '^[A-Z0-9]{1,16}$'),
+  session_key    date        not null,
+  target_mean    numeric     not null check (target_mean > 0),
+  target_low     numeric              check (target_low is null or target_low > 0),
+  target_high    numeric              check (target_high is null or target_high > 0),
+  analysts       integer     not null check (analysts between 1 and 200),
+  recommendation text                 check (recommendation is null or char_length(recommendation) <= 30),
+  distribution   jsonb       not null default '{}'::jsonb,
+  source         text        not null check (source in ('yahoo')),
+  -- Momento da coleta (nao e a data de publicacao das recomendacoes).
+  fetched_at     timestamptz not null,
+  created_at     timestamptz not null default now(),
+  primary key (ticker, session_key)
+);
+
+alter table public.invest_track_asset_map enable row level security;
+alter table public.invest_track_asset_map force row level security;
+revoke all on table public.invest_track_asset_map from anon, authenticated;
+alter table public.invest_track_consensus_snapshot enable row level security;
+alter table public.invest_track_consensus_snapshot force row level security;
+revoke all on table public.invest_track_consensus_snapshot from anon, authenticated;
+
+-- Consenso: UPDATE, DELETE e TRUNCATE bloqueados para todos os papeis. Manutencao
+-- autorizada libera so na propria transacao: set local invest_track.allow_market_delete = 'on';
+create or replace function public.invest_track_consensus_snapshot_guard()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if coalesce(current_setting('invest_track.allow_market_delete', true), '') <> 'on' then
+    raise exception 'retrato de consenso e imutavel (manutencao autorizada: set local invest_track.allow_market_delete = ''on'')';
+  end if;
+  if tg_op = 'TRUNCATE' then
+    return null;
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists invest_track_consensus_snapshot_guard on public.invest_track_consensus_snapshot;
+create trigger invest_track_consensus_snapshot_guard
+  before update or delete on public.invest_track_consensus_snapshot
+  for each row execute function public.invest_track_consensus_snapshot_guard();
+
+drop trigger if exists invest_track_consensus_snapshot_no_truncate on public.invest_track_consensus_snapshot;
+create trigger invest_track_consensus_snapshot_no_truncate
+  before truncate on public.invest_track_consensus_snapshot
+  for each statement execute function public.invest_track_consensus_snapshot_guard();

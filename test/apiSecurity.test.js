@@ -91,6 +91,7 @@ test('producao sem banco recusa contas e dados (nada fica so na memoria)', async
 
 test('avaliacao diaria so com o segredo do agendador', async () => {
   assert.equal((await call('GET', '/api/cron/daily-eval')).status, 401)
+  assert.equal((await call('GET', '/api/cron/asset-map')).status, 401)
   const token = await register('cron@example.invalid')
   assert.equal((await call('GET', '/api/cron/daily-eval', null, token)).status, 401, 'token de usuario nao dispara')
   process.env.CRON_SECRET = 'valor-ficticio-de-teste-do-agendador-0123456789'
@@ -101,6 +102,9 @@ test('avaliacao diaria so com o segredo do agendador', async () => {
     await handler(req, { statusCode: 200, setHeader() {}, writeHead(s) { status = s }, end(b) { out = b; status = status || this.statusCode } })
     assert.equal(status, 200)
     assert.equal(JSON.parse(out).lastStatus, 'desligado', 'sem banco/historico: nao grava nada')
+    const req2 = { method: 'GET', url: '/api/cron/asset-map', headers: { host: 'x', authorization: `Bearer ${process.env.CRON_SECRET}` } }
+    await handler(req2, { statusCode: 200, setHeader() {}, writeHead(s) { status = s }, end(b) { out = b; status = status || this.statusCode } })
+    assert.equal(JSON.parse(out).lastStatus, 'desligado', 'F2A: sem MARKET_DATA_ENABLED nao baixa nem grava')
   } finally {
     delete process.env.CRON_SECRET
   }

@@ -10,6 +10,7 @@ import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfi
 import { createDecisionRoutes } from '../server/decisionRoutes.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
 import { createCloudSnapshotter } from '../server/cloudSnapshot.js'
+import { createMarketDataStore, isMarketDataEnabled, refreshAssetMap } from '../server/marketDataStore.js'
 import { CLOUD_UNAVAILABLE_MESSAGE, RETIRED_MESSAGE, cloudBlocked, isRetiredRoute, requiresDurableCloud } from '../server/cloudPolicy.js'
 
 const yahooFinance = new YahooFinance()
@@ -114,10 +115,15 @@ async function loadMarketForEvaluation(tickers) {
   return market
 }
 
+const marketDataStore = createMarketDataStore({ url: process.env.SUPABASE_URL, serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY })
+const ASSET_MAP_STATUS_KEY = 'system:asset-map'
+
 const runDailyEvaluation = createDailyEvaluation({
   listAccounts: async () => (await listCloudRowsByPrefix('legacy:')).map((r) => ({ userId: r.key.slice('legacy:'.length), data: r.data || {} })),
   loadMarket: loadMarketForEvaluation,
   store: decisionHistoryStore,
+  // F2A: so depois da migration 20261209 e com MARKET_DATA_ENABLED=1.
+  consensus: isMarketDataEnabled() && marketDataStore.configured() ? marketDataStore : null,
   readStatus: async () => (await getCloudDataByUserId(DAILY_EVAL_STATUS_KEY))?.data || null,
   writeStatus: (status) => writeCloudDataByUserId(DAILY_EVAL_STATUS_KEY, status),
   enabled: () => isCloudDatabaseConfigured() && isDecisionHistoryEnabled() && decisionHistoryStore.configured(),
@@ -742,6 +748,28 @@ export default async function handler(req, res) {
       const status = await runDailyEvaluation({ final })
       dailyEvalStatusCache = { at: 0, value: null }
       sendJson(res, status.lastStatus === 'erro' ? 500 : 200, status)
+      return
+    }
+
+    // F2A: mapa ticker -> CNPJ/tipo a partir da CVM (~2 MB), semanal. Desligado sem MARKET_DATA_ENABLED=1.
+    if (pathname === '/api/cron/asset-map') {
+      if (!isCronAuthorized(req)) {
+        sendJson(res, 401, { error: 'Nao autorizado.' })
+        return
+      }
+      if (!isMarketDataEnabled() || !marketDataStore.configured()) {
+        sendJson(res, 200, { lastStatus: 'desligado' })
+        return
+      }
+      const startedAt = new Date().toISOString()
+      let status
+      try {
+        status = { lastRunAt: startedAt, lastStatus: 'ok', ...(await refreshAssetMap({ store: marketDataStore })) }
+      } catch (error) {
+        status = { lastRunAt: startedAt, lastStatus: 'erro', error: String(error?.message || error).slice(0, 200) }
+      }
+      await writeCloudDataByUserId(ASSET_MAP_STATUS_KEY, status).catch((error) => console.error('[asset-map]', error?.message || error))
+      sendJson(res, status.lastStatus === 'ok' ? 200 : 500, status)
       return
     }
 
