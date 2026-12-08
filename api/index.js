@@ -937,8 +937,10 @@ export default async function handler(req, res) {
         return
       }
 
-      const payload = await yahooFinance.search(query, { lang: 'pt-BR', region: 'BR', quotesCount: 12, newsCount: 0 })
-      const entries = (Array.isArray(payload?.quotes) ? payload.quotes : []).filter((item) => item.exchange === 'SAO' || String(item.symbol ?? '').endsWith('.SA'))
+      // Em pt-BR o Yahoo manda typeDisp "Ação" e a validacao da biblioteca recusa a resposta
+      // inteira; os campos usados abaixo sao conferidos um a um.
+      const payload = await yahooFinance.search(query, { lang: 'pt-BR', region: 'BR', quotesCount: 12, newsCount: 0 }, { validateResult: false })
+      const entries = (Array.isArray(payload?.quotes) ? payload.quotes : []).filter((item) => item && typeof item.symbol === 'string' && (item.exchange === 'SAO' || item.symbol.endsWith('.SA')))
       // Tipo por evidencia (cadastro CVM > Yahoo); ETF nunca vira FII.
       const quoteTypes = Object.fromEntries(entries.map((item) => [fromYahooSymbol(item.symbol), item.quoteType]))
       const infos = await assetCatalog.lookup(Object.keys(quoteTypes), quoteTypes)
