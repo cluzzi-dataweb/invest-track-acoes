@@ -116,3 +116,16 @@ test('uma unica funcao: telas leem result.score, nenhum calculo de nota no app',
   assert.doesNotMatch(src, /SCORE_WEIGHTS|piecewise\(|0\.35\s*\*/)
   assert.match(src, /function scoreChip\(/)
 })
+
+test('dicas: um componente, conteudo do motor/analistas do proprio ativo, sem title nativo duplicado', () => {
+  const src = readFileSync(new URL('../app.js', import.meta.url), 'utf8')
+  const tips = src.slice(src.indexOf('// --- Dicas (tooltips)'), src.indexOf('function consensusBadge('))
+  assert.match(tips, /function tipDecisionHtml\(r\)[\s\S]*r\.headline[\s\S]*r\.favorable[\s\S]*r\.contrary/)
+  assert.match(tips, /function tipScoreHtml\(r\)[\s\S]*s\.components[\s\S]*s\.unavailable/)
+  assert.match(tips, /function tipConsensusHtml\(a\)[\s\S]*distribution[\s\S]*analystFetchedText/)
+  const badge = src.slice(src.indexOf('function decisionBadge('), src.indexOf('function decisionWithScore('))
+  assert.doesNotMatch(badge, /title=/)
+  assert.match(badge, /tipAttr\("decision"/)
+  assert.match(badge, /tipAttr\("score"/)
+  assert.doesNotMatch(src, /class="cell-decision" data-label="Sugestao do app" title=/)
+})

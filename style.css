@@ -2157,3 +2157,42 @@ table.score-table td { white-space: normal; vertical-align: top; }
   table.score-table td { display: block; padding: 2px 0; }
   table.score-table tr { display: block; padding: 6px 0; border-bottom: 1px solid var(--border); }
 }
+
+/* Dicas (tooltips) da nota, da sugestao do app e do consenso: um componente, grafite. */
+[data-tip] { cursor: help; }
+button[data-tip] { cursor: pointer; }
+.tip-layer {
+  position: fixed; z-index: 80; display: none; width: max-content; max-width: min(340px, calc(100vw - 16px));
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-strong);
+  background: #171b1a; color: var(--text); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  font-size: 0.8rem; line-height: 1.4; pointer-events: none;
+}
+.tip-layer.open { display: block; animation: tip-in 0.12s ease-out; }
+@keyframes tip-in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+.tip-h { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.tip-h > span { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
+.tip-score { font-size: 1.05rem; padding: 0 6px; border-radius: 6px; border: 1px solid transparent; }
+.tip-score small { font-size: 0.68rem; color: var(--muted); font-weight: 500; }
+.tip-p { margin: 0 0 6px; }
+.tip-warn { color: var(--yellow); }
+.tip-bars { display: grid; gap: 3px; margin: 2px 0 6px; }
+.tip-bar { display: grid; grid-template-columns: 118px 1fr 26px; align-items: center; gap: 8px; }
+.tip-bar span { color: var(--muted); font-size: 0.74rem; }
+.tip-bar em { font-style: normal; font-size: 0.66rem; opacity: 0.75; }
+.tip-bar i { display: block; height: 5px; border-radius: 3px; background: var(--border-strong); overflow: hidden; }
+.tip-bar b { display: block; height: 100%; background: var(--blue); }
+.tip-bar strong { text-align: right; font-variant-numeric: tabular-nums; font-size: 0.76rem; }
+.tip-sec { margin-top: 5px; }
+.tip-k { display: block; font-size: 0.66rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin-bottom: 1px; }
+.tip-sec ul { margin: 0; padding-left: 14px; }
+.tip-sec li { margin: 1px 0; }
+.tip-sec.pos .tip-k { color: #4ade80; }
+.tip-sec.neg .tip-k { color: var(--red); }
+.tip-sec.warn .tip-k { color: var(--yellow); }
+.tip-foot { margin: 7px 0 0; color: var(--muted); font-size: 0.7rem; }
+.tip-stack { display: flex; height: 7px; border-radius: 4px; overflow: hidden; margin: 2px 0 5px; background: var(--border-strong); }
+.tip-stack i, .tip-legend i { display: block; }
+.tip-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; font-size: 0.74rem; color: var(--muted); }
+.tip-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.tip-legend i { width: 8px; height: 8px; border-radius: 2px; }
+.d-sb { background: #16a34a; } .d-b { background: #4ade80; } .d-h { background: #8b9491; } .d-s { background: #f08c4a; } .d-ss { background: #f26d6d; }

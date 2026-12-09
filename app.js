@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261212-1";
+const APP_VERSION = "20261212-2";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1801,21 +1801,184 @@ function distributionBar(dist) {
 }
 
 // Selo do consenso (contorno) + numero de analistas. Um so formato para todas as telas.
+// --- Dicas (tooltips) -----------------------------------------------------------
+// Um componente para todas as telas. Os selos registram o objeto real (resultado do
+// motor ou dados dos analistas) por "tipo:ticker"; o conteudo e montado na hora, a
+// partir da avaliacao individual do ativo. Mouse: ao passar. Toque: o primeiro toque
+// mostra a dica (na nota, o segundo toque abre o painel).
+const _tips = new Map();
+function tipAttr(kind, ticker, data) {
+  if (!data) return "";
+  const key = `${kind}:${normalizeTicker(ticker) || "-"}`;
+  _tips.set(key, data);
+  return ` data-tip="${escapeHtml(key)}"`;
+}
+
+const tipList = (title, items, cls = "") => (items && items.length
+  ? `<div class="tip-sec ${cls}"><span class="tip-k">${escapeHtml(title)}</span><ul>${items.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul></div>`
+  : "");
+
+const SCORE_SHORT = { consensus: "Consenso", upside: "Potencial", reliability: "Confiabilidade", trend: "Tendencia", volatility: "Volatilidade" };
+
+function tipScoreHtml(r) {
+  const s = r?.score;
+  if (!s) return "";
+  if (!Number.isFinite(s.value)) {
+    return `<div class="tip-h"><strong>Sem nota</strong><span>${escapeHtml(r.ticker)}</span></div><p class="tip-p">${escapeHtml(s.reason)}</p>`;
+  }
+  const bars = s.components.map((c) => `<div class="tip-bar"><span>${SCORE_SHORT[c.key] || escapeHtml(c.label)} <em>${String(c.effectiveWeight ?? c.weight).replace(".", ",")}%</em></span><i><b style="width:${c.score}%"></b></i><strong>${c.score}</strong></div>`).join("");
+  const limits = [...s.unavailable, ...(s.partial ? ["Pesos redistribuidos entre os criterios disponiveis"] : [])];
+  return `
+    <div class="tip-h"><strong class="tip-score score-${s.tone}">${s.value}<small>/100</small></strong><span>${escapeHtml(s.label)} · ${escapeHtml(r.ticker)}</span></div>
+    ${s.cap ? `<p class="tip-p tip-warn">Calculada ${s.raw}, limitada a ${s.cap.max}: ${escapeHtml(s.cap.why)}.</p>` : ""}
+    <div class="tip-bars">${bars}</div>
+    ${tipList("A favor", s.favorable.slice(0, 3), "pos")}
+    ${tipList("Contra", s.contrary.filter((x) => !x.startsWith("Nota limitada")).slice(0, 3), "neg")}
+    ${tipList("Limitacoes", limits, "warn")}
+    <p class="tip-foot">Clique para ver detalhes · nao e probabilidade de lucro</p>`;
+}
+
+function tipDecisionHtml(r) {
+  if (!r) return "";
+  const d = r.decision === "DADOS INSUFICIENTES" ? "Sem dados" : (DECISION_META[r.decision]?.label || r.decision);
+  const missing = r.data?.level !== "completa" && r.data?.missing?.length ? [`Faltam: ${r.data.missing.join("; ")}`] : [];
+  return `
+    <div class="tip-h"><strong>Sugestao do app: ${escapeHtml(d)}</strong><span>${escapeHtml(r.ticker)}</span></div>
+    <p class="tip-p">${escapeHtml(r.headline)}</p>
+    ${tipList("A favor", (r.favorable || []).slice(0, 2), "pos")}
+    ${tipList("Contra", (r.contrary || []).slice(0, 2), "neg")}
+    ${tipList("Pode mudar se", (r.conditions || []).slice(0, 1))}
+    ${tipList("Dados", missing, "warn")}`;
+}
+
+function tipConsensusHtml(a) {
+  const cov = analystCoverage(a);
+  const c = analystConsensusOf(a);
+  const tk = escapeHtml(normalizeTicker(a?.ticker));
+  if (!c) {
+    const st = ANALYST_STATE[cov === "ok" || cov === "stale" ? "unknown" : cov] || ANALYST_STATE.unknown;
+    return `<div class="tip-h"><strong>Analistas: ${escapeHtml(st.text)}</strong><span>${tk}</span></div><p class="tip-p">${escapeHtml(st.title)}</p>${a?.fetchedAt ? `<p class="tip-foot">${escapeHtml(analystFetchedText(a))}</p>` : ""}`;
+  }
+  const dist = a.distribution || {};
+  const parts = [["strongBuy", "compra forte", "sb"], ["buy", "compra", "b"], ["hold", "manter", "h"], ["sell", "venda", "s"], ["strongSell", "venda forte", "ss"]]
+    .map(([k, l, cls]) => ({ n: toNumber(dist[k], 0), l, cls }))
+    .filter((p) => p.n > 0);
+  const total = parts.reduce((x, p) => x + p.n, 0);
+  const n = Math.round(toNumber(a.analystsCount, 0) || total);
+  const stack = total
+    ? `<div class="tip-stack">${parts.map((p) => `<i class="d-${p.cls}" style="width:${(p.n / total) * 100}%"></i>`).join("")}</div>
+       <div class="tip-legend">${parts.map((p) => `<span><i class="d-${p.cls}"></i>${p.n} ${p.l}</span>`).join("")}</div>`
+    : '<p class="tip-p">Distribuicao das recomendacoes nao informada pela fonte.</p>';
+  const tm = toNumber(a.targetMean, NaN);
+  const lo = toNumber(a.targetMin, NaN);
+  const hi = toNumber(a.targetMax, NaN);
+  return `
+    <div class="tip-h"><strong>Consenso: ${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</strong><span>${n} analista(s) · ${tk}</span></div>
+    ${stack}
+    ${Number.isFinite(tm) ? `<p class="tip-p">Preco-alvo medio ${fmtCurrency(tm)}${Number.isFinite(lo) && Number.isFinite(hi) ? ` (de ${fmtCurrency(lo)} a ${fmtCurrency(hi)})` : ""}</p>` : ""}
+    ${cov === "stale" ? '<p class="tip-p tip-warn">Desatualizado: a ultima consulta falhou; mostrando o valor anterior.</p>' : ""}
+    <p class="tip-foot">${escapeHtml(a.fetchedAt ? `Yahoo Finance, ${analystFetchedText(a)} (data da consulta, nao da publicacao)` : "Yahoo Finance")}</p>`;
+}
+
+function tipHtmlFor(key) {
+  const data = _tips.get(key);
+  if (!data) return "";
+  const kind = key.split(":")[0];
+  if (kind === "score") return tipScoreHtml(data);
+  if (kind === "decision") return tipDecisionHtml(data);
+  if (kind === "consensus") return tipConsensusHtml(data);
+  return "";
+}
+
+let _tipEl = null;
+let _tipTarget = null;
+let _tipTimer = null;
+let _tipTouchArmed = null;
+let _lastPointerTouch = false;
+
+function showTip(target) {
+  const html = tipHtmlFor(target.getAttribute("data-tip"));
+  if (!html) return;
+  if (!_tipEl) {
+    _tipEl = document.createElement("div");
+    _tipEl.className = "tip-layer";
+    _tipEl.setAttribute("role", "tooltip");
+    _tipEl.id = "tipLayer";
+    document.body.appendChild(_tipEl);
+  }
+  _tipEl.innerHTML = html;
+  _tipEl.classList.add("open");
+  if (_tipTarget && _tipTarget !== target) _tipTarget.removeAttribute("aria-describedby");
+  _tipTarget = target;
+  target.setAttribute("aria-describedby", "tipLayer");
+  const r = target.getBoundingClientRect();
+  const w = _tipEl.offsetWidth;
+  const h = _tipEl.offsetHeight;
+  const vw = document.documentElement.clientWidth;
+  const vh = window.innerHeight;
+  const left = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), vw - w - 8);
+  let top = r.bottom + 8;
+  if (top + h > vh - 8 && r.top - h - 8 > 8) top = r.top - h - 8;
+  if (top + h > vh - 8) top = Math.max(8, vh - h - 8);
+  _tipEl.style.left = `${Math.round(left)}px`;
+  _tipEl.style.top = `${Math.round(top)}px`;
+}
+
+function hideTip() {
+  clearTimeout(_tipTimer);
+  if (_tipTarget) _tipTarget.removeAttribute("aria-describedby");
+  _tipTarget = null;
+  _tipTouchArmed = null;
+  if (_tipEl) _tipEl.classList.remove("open");
+}
+
+function initTips() {
+  document.addEventListener("pointerdown", (event) => { _lastPointerTouch = event.pointerType === "touch"; }, true);
+  document.addEventListener("mouseover", (event) => {
+    if (_lastPointerTouch) return;
+    const t = event.target.closest?.("[data-tip]");
+    if (!t || t === _tipTarget) return;
+    clearTimeout(_tipTimer);
+    _tipTimer = setTimeout(() => showTip(t), 120);
+  });
+  document.addEventListener("mouseout", (event) => {
+    if (_lastPointerTouch) return;
+    const t = event.target.closest?.("[data-tip]");
+    if (!t || (event.relatedTarget && t.contains(event.relatedTarget))) return;
+    hideTip();
+  });
+  document.addEventListener("focusin", (event) => {
+    if (_lastPointerTouch) return;
+    const t = event.target.closest?.("[data-tip]");
+    if (t) showTip(t);
+  });
+  document.addEventListener("focusout", () => { if (!_tipTouchArmed) hideTip(); });
+  // Toque: 1o toque mostra a dica e segura a acao; 2o toque no mesmo item segue normal.
+  document.addEventListener("click", (event) => {
+    if (!_lastPointerTouch) return;
+    const t = event.target.closest?.("[data-tip]");
+    if (!t) { if (!event.target.closest?.(".tip-layer")) hideTip(); return; }
+    if (_tipTouchArmed === t) { hideTip(); return; }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    showTip(t);
+    _tipTouchArmed = t;
+  }, true);
+  window.addEventListener("scroll", () => { if (!_tipTouchArmed) hideTip(); }, true);
+  window.addEventListener("resize", hideTip);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") hideTip(); });
+}
+
 function consensusBadge(analyst, { withCount = true } = {}) {
   const cov = analystCoverage(analyst);
   const c = analystConsensusOf(analyst);
+  const tip = tipAttr("consensus", analyst?.ticker, analyst);
   if (!c) {
     const st = ANALYST_STATE[cov === "ok" || cov === "stale" ? "unknown" : cov] || ANALYST_STATE.unknown;
-    return `<span class="rec rec-na" title="${escapeHtml(st.title)}">${escapeHtml(st.text)}</span>`;
+    return `<span class="rec rec-na"${tip}>${escapeHtml(st.text)}</span>`;
   }
   const n = Math.round(toNumber(analyst.analystsCount, 0) || toNumber(c.components?.distTotal, 0));
-  const tip = [
-    `Consenso de ${n} analista(s)`,
-    distributionText(analyst.distribution),
-    analystFetchedText(analyst),
-    cov === "stale" ? "desatualizado: a ultima consulta falhou" : ""
-  ].filter(Boolean).join(" · ");
-  return `<span class="rec rec-${CONSENSUS_TONE[c.label] || "neu"}${cov === "stale" ? " rec-stale" : ""}" title="${escapeHtml(tip)}">${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</span>${withCount && n ? `<span class="rec-n">${n} anal.</span>` : ""}${cov === "stale" ? '<span class="rec-flag" title="A ultima consulta falhou; mostrando o valor anterior">desatualizado</span>' : ""}`;
+  return `<span class="rec rec-${CONSENSUS_TONE[c.label] || "neu"}${cov === "stale" ? " rec-stale" : ""}"${tip}>${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</span>${withCount && n ? `<span class="rec-n">${n} anal.</span>` : ""}${cov === "stale" ? '<span class="rec-flag" title="A ultima consulta falhou; mostrando o valor anterior">desatualizado</span>' : ""}`;
 }
 
 // Potencial ate o preco-alvo medio (so com alvo e preco validos).
@@ -3003,7 +3166,7 @@ function decisionIndexFor(rows) {
 function decisionBadge(result, labelOverride = "") {
   const d = result?.decision || "DADOS INSUFICIENTES";
   const meta = DECISION_META[d] || DECISION_META["DADOS INSUFICIENTES"];
-  return `<span class="badge ${meta.cls}" title="${escapeHtml(result?.headline || "")}">${escapeHtml(labelOverride || (d === "DADOS INSUFICIENTES" ? "SEM DADOS" : d))}</span>`;
+  return `<span class="badge ${meta.cls}"${result ? tipAttr("decision", result.ticker, result) : ""}>${escapeHtml(labelOverride || (d === "DADOS INSUFICIENTES" ? "SEM DADOS" : d))}</span>`;
 }
 
 // Nota de atratividade (lib/engine.js, result.score): so exibida aqui, nunca calculada.
@@ -3011,11 +3174,11 @@ function scoreChip(result, ticker) {
   const s = result?.score;
   if (!s) return "";
   const t = escapeHtml(normalizeTicker(ticker || result.ticker));
+  const tip = tipAttr("score", ticker || result.ticker, result);
   if (!Number.isFinite(s.value)) {
-    return `<button type="button" class="score-chip score-none" data-score="${t}" title="${escapeHtml(`Sem nota: ${s.reason}`)}">Sem nota</button>`;
+    return `<button type="button" class="score-chip score-none" data-score="${t}"${tip} aria-label="Sem nota">Sem nota</button>`;
   }
-  const hint = `Nota de atratividade ${s.value}/100: ${s.label}${s.cap ? ` (limitada a ${s.cap.max}: ${s.cap.why})` : ""}${s.partial ? " · parcial" : ""}. Nao e probabilidade de lucro. Clique para ver os criterios.`;
-  return `<button type="button" class="score-chip score-${s.tone}" data-score="${t}" title="${escapeHtml(hint)}"><strong>${s.value}</strong><span>/100</span></button>`;
+  return `<button type="button" class="score-chip score-${s.tone}" data-score="${t}"${tip} aria-label="Nota ${s.value} de 100, ${escapeHtml(s.label)}"><strong>${s.value}</strong><span>/100</span></button>`;
 }
 
 function decisionWithScore(result, ticker) {
@@ -3309,7 +3472,7 @@ function renderRadar(rows) {
           <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(i.ticker)}">${escapeHtml(i.ticker)}</button> <span class="muted-text">${SOURCE_LABEL[i.source] || ""}</span></td>
           <td data-label="Analistas">${consensusBadge(i.analyst)}</td>
           ${upsideCell(i.result.asset.attractiveness.upsidePct, i.analyst).replace("<td", '<td data-label="Potencial"')}
-          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(i.result.headline)}">${decisionWithScore(i.result, i.ticker)}</td>
+          <td class="cell-decision" data-label="Sugestao do app">${decisionWithScore(i.result, i.ticker)}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<p class="muted-text">${onlyBuy ? "Nenhum ativo com sugestao de compra agora." : "Nenhum ativo com analistas favoraveis entre carteira, watchlist e Top 10."}</p>`;
@@ -3369,7 +3532,7 @@ function portfolioRowHtml(row) {
       <td class="num ${pnlCls}" data-label="Resultado">${fmtCurrency(row.pnlValue)}<span class="sub">${fmtPct(row.pnlPct)}</span></td>
       <td class="cell-rec" data-label="Analistas">${consensusBadge(row.analyst)}</td>
       ${upsideCell(row.upsidePct, row.analyst).replace("<td", '<td data-label="Potencial"')}
-      <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(row.decision.headline)}">${decisionWithScore(row.decision, ticker)}${trailingPendingTag(row.decision)}</td>
+      <td class="cell-decision" data-label="Sugestao do app">${decisionWithScore(row.decision, ticker)}${trailingPendingTag(row.decision)}</td>
     </tr>`;
 }
 
@@ -4075,7 +4238,7 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
   const rowsHtml = sortByScore(state.top10, (item) => index.get(normalizeTicker(item.ticker))?.result, "top10")
     .map((item) => {
       const evaluated = index.get(normalizeTicker(item.ticker));
-      const analyst = evaluated?.analyst || { available: true, analystsCount: item.analystsCount, targetMean: item.targetMean, targetMax: item.targetMax, recommendationRaw: item.recommendation };
+      const analyst = evaluated?.analyst || { ticker: item.ticker, available: true, analystsCount: item.analystsCount, targetMean: item.targetMean, targetMax: item.targetMax, recommendationRaw: item.recommendation };
       const upside = calculateUpside(item.currentPrice, item.targetMean);
       return `
         <tr>
@@ -4085,7 +4248,7 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
           <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
           <td class="num" data-label="Preco-alvo medio">${fmtCurrency(item.targetMean)}</td>
           ${upsideCell(upside, analyst).replace("<td", '<td data-label="Potencial"')}
-          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionWithScore(evaluated.result, item.ticker)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
+          <td class="cell-decision" data-label="Sugestao do app">${evaluated ? `${decisionWithScore(evaluated.result, item.ticker)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
           <td class="cell-actions">
             <button type="button" class="small" data-action="add-top10-watchlist" data-ticker="${item.ticker}">+ Watchlist</button>
             <button type="button" class="small" data-action="add-top10-portfolio" data-ticker="${item.ticker}">+ Carteira</button>
@@ -4517,7 +4680,7 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
           <td class="num" data-label="Preco desejado" title="${atDesired ? "Cotacao no seu preco desejado ou abaixo" : ""}">${fmtCurrency(desired)}</td>
           <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
           ${upsideCell(toNumber(evaluated?.result?.upsidePct, NaN), analyst).replace("<td", '<td data-label="Potencial"')}
-          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? decisionWithScore(evaluated.result, ticker) : "-"}</td>
+          <td class="cell-decision" data-label="Sugestao do app">${evaluated ? decisionWithScore(evaluated.result, ticker) : "-"}</td>
           <td data-label="Observacao">${escapeHtml(item.notes || "-")}</td>
           <td class="cell-actions"><button type="button" class="small danger-text" data-action="remove-watch" data-id="${item.id}">Remover</button></td>
         </tr>
@@ -5439,6 +5602,7 @@ async function boot() {
   syncPortfolioAlerts();
 
   createAppLayout();
+  initTips();
   initExternalNoiseMonitor();
   render();
   await checkApiHealth();
