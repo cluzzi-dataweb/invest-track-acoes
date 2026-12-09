@@ -1,5 +1,5 @@
-// Nota de atratividade (0-100): uma funcao (no motor), sem inventar dado, com tetos
-// pelas regras de protecao/risco e sem deixar potencial alto sozinho inflar a nota.
+// Nota de atratividade (0-100): uma funcao (no motor), sem inventar dado. Mede o ATIVO:
+// protecoes/concentracao da posicao pesam so na sugestao; teto so por risco do proprio ativo.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -44,7 +44,7 @@ test('potencial muito alto SOZINHO nao produz nota alta (teto de +30% e consenso
   assert.equal(s30.components.find((c) => c.key === 'upside').score, s100.components.find((c) => c.key === 'upside').score)
 })
 
-test('consenso desfavoravel: nota baixa e, se o motor manda reduzir/vender, teto aplicado', () => {
+test('consenso desfavoravel com queda relevante: nota baixa e teto de risco do proprio ativo', () => {
   const sellers = buyers({ analystsCount: 9, targetMean: 36, targetMin: 32, targetMax: 41, distribution: { buy: 1, hold: 3, sell: 4, strongSell: 1 } })
   const w = score(watch({ analyst: sellers }))
   assert.ok(w.value < 50, `nota ${w.value}`)
@@ -52,6 +52,7 @@ test('consenso desfavoravel: nota baixa e, se o motor manda reduzir/vender, teto
   const p = evaluate(position({ analyst: sellers }))
   assert.ok([DECISION.REDUCE, DECISION.SELL].includes(p.decision))
   assert.ok(p.score.value <= 49)
+  assert.equal(p.score.value, w.value, 'mesma nota na carteira e fora dela')
 })
 
 test('baixa cobertura (abaixo do minimo de analistas) = Sem nota, nunca zero', () => {
@@ -91,17 +92,39 @@ test('historico indisponivel: tendencia e volatilidade ficam de fora (pesos redi
   assert.ok(Number.isFinite(s.value))
   assert.equal(s.partial, true)
   assert.equal(s.components.length, 3)
-  assert.equal(s.unavailable.length, 2)
+  assert.equal(s.unavailable.length, 3, 'aviso de nota parcial + tendencia + volatilidade')
   assert.equal(Math.round(s.components.reduce((a, c) => a + c.effectiveWeight, 0)), 100)
 })
 
-test('RSI esticado limita a tendencia; nota nunca ignora protecao pendente', () => {
+test('RSI esticado limita a tendencia (risco do proprio ativo)', () => {
   const hot = score(watch({ history: history({ rsi: 78, sma50: 33 }) }))
   assert.ok(hot.components.find((c) => c.key === 'trend').score <= 40)
+})
+
+test('nota independe da posicao pessoal: trailing pendente, stop e concentracao mudam a sugestao, nao a nota', () => {
+  const base = score(watch())
   const pending = evaluate(position({ position: { quantity: 100, avgPrice: 35, trailingPct: 10 }, trailing: { reliable: false, storedHigh: 60, suggestedHigh: 60, reason: 'em revisao' } }))
   assert.ok(['R04-TRAILING-NAO-VALIDADO', 'R10-COMPRA-BLOQ-PROTECAO'].includes(pending.ruleId))
-  assert.ok(pending.score.value <= 69)
-  if (pending.score.raw > 69) assert.ok(pending.score.contrary[0].startsWith('Nota limitada a'))
+  const stopHit = evaluate(position({ position: { quantity: 100, avgPrice: 50, stopLossPct: 10 } }))
+  assert.equal(stopHit.decision, DECISION.SELL)
+  const heavy = evaluate(position({ concentration: { weightPct: 40, kind: 'exact', buyAllowed: false, rebalance: true, applies: true } }))
+  assert.equal(heavy.decision, DECISION.REDUCE)
+  for (const r of [pending, stopHit, heavy]) {
+    assert.equal(r.score.value, base.value, r.ruleId)
+    assert.equal(r.score.cap, null)
+    assert.ok(!r.score.contrary.some((c) => /trailing|stop|carteira|concentracao/i.test(c)), r.ruleId)
+  }
+})
+
+test('nota parcial: marcada no chip, explicada na dica, ordenada depois da completa no empate', () => {
+  const s = score(watch({ history: history({ volatilityPct: null }) }))
+  assert.equal(s.partial, true)
+  assert.equal(s.criteria, 4)
+  assert.match(s.unavailable[0], /Avaliacao parcial: 4 de 5 criterios.*volatilidade.*Nao equivale a uma nota completa/)
+  const src = readFileSync(new URL('../app.js', import.meta.url), 'utf8')
+  assert.match(src, /function scoreChip[\s\S]*?is-partial[\s\S]*?parcial/)
+  assert.match(src, /function tipScoreHtml[\s\S]*?Parcial · \$\{s\.criteria\} de 5/)
+  assert.match(src, /function sortByScore[\s\S]*?partial\(a\) - partial\(b\)/)
 })
 
 test('volatilidade anualizada a partir do historico diario (sem fonte nova)', () => {

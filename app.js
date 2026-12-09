@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261212-2";
+const APP_VERSION = "20261212-3";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1827,9 +1827,9 @@ function tipScoreHtml(r) {
     return `<div class="tip-h"><strong>Sem nota</strong><span>${escapeHtml(r.ticker)}</span></div><p class="tip-p">${escapeHtml(s.reason)}</p>`;
   }
   const bars = s.components.map((c) => `<div class="tip-bar"><span>${SCORE_SHORT[c.key] || escapeHtml(c.label)} <em>${String(c.effectiveWeight ?? c.weight).replace(".", ",")}%</em></span><i><b style="width:${c.score}%"></b></i><strong>${c.score}</strong></div>`).join("");
-  const limits = [...s.unavailable, ...(s.partial ? ["Pesos redistribuidos entre os criterios disponiveis"] : [])];
+  const limits = s.unavailable;
   return `
-    <div class="tip-h"><strong class="tip-score score-${s.tone}">${s.value}<small>/100</small></strong><span>${escapeHtml(s.label)} · ${escapeHtml(r.ticker)}</span></div>
+    <div class="tip-h"><strong class="tip-score score-${s.tone}">${s.value}<small>/100</small></strong><span>${s.partial ? `<b class="tip-partial">Parcial · ${s.criteria} de 5</b> ` : ""}${escapeHtml(s.label)} · ${escapeHtml(r.ticker)}</span></div>
     ${s.cap ? `<p class="tip-p tip-warn">Calculada ${s.raw}, limitada a ${s.cap.max}: ${escapeHtml(s.cap.why)}.</p>` : ""}
     <div class="tip-bars">${bars}</div>
     ${tipList("A favor", s.favorable.slice(0, 3), "pos")}
@@ -3178,7 +3178,8 @@ function scoreChip(result, ticker) {
   if (!Number.isFinite(s.value)) {
     return `<button type="button" class="score-chip score-none" data-score="${t}"${tip} aria-label="Sem nota">Sem nota</button>`;
   }
-  return `<button type="button" class="score-chip score-${s.tone}" data-score="${t}"${tip} aria-label="Nota ${s.value} de 100, ${escapeHtml(s.label)}"><strong>${s.value}</strong><span>/100</span></button>`;
+  const part = s.partial ? " is-partial" : "";
+  return `<button type="button" class="score-chip score-${s.tone}${part}" data-score="${t}"${tip} aria-label="Nota ${s.partial ? "parcial " : ""}${s.value} de 100, ${escapeHtml(s.label)}"><strong>${s.value}</strong><span>/100</span>${s.partial ? '<em class="score-partial">parcial</em>' : ""}</button>`;
 }
 
 function decisionWithScore(result, ticker) {
@@ -3200,7 +3201,8 @@ function scoreSortHeader(key) {
 
 function sortByScore(list, getResult, key) {
   if (!scoreSortOn(key)) return list;
-  return list.slice().sort((a, b) => scoreValue(getResult(b)) - scoreValue(getResult(a)));
+  const partial = (x) => (getResult(x)?.score?.partial ? 1 : 0);
+  return list.slice().sort((a, b) => scoreValue(getResult(b)) - scoreValue(getResult(a)) || partial(a) - partial(b));
 }
 
 function quoteTagFor(quoteState) {
@@ -4039,8 +4041,8 @@ function scoreSection(s, list) {
     </tr>`).join("");
   return `
     <section class="score-section" id="scoreSection">
-      <h4>Nota de atratividade <span class="score-chip score-${s.tone}"><strong>${s.value}</strong><span>/100</span></span> <span class="score-label">${escapeHtml(s.label)}</span></h4>
-      <p class="muted-text small">Mede a atratividade pelos criterios abaixo; nao e probabilidade de lucro e nao substitui a sugestao do app.${s.cap ? ` Nota calculada ${s.raw}, limitada a ${s.cap.max} porque ${escapeHtml(s.cap.why)}.` : ""}${s.partial ? " Sem todos os criterios: pesos redistribuidos entre os disponiveis." : ""}</p>
+      <h4>Nota de atratividade <span class="score-chip score-${s.tone}${s.partial ? " is-partial" : ""}"><strong>${s.value}</strong><span>/100</span>${s.partial ? '<em class="score-partial">parcial</em>' : ""}</span> <span class="score-label">${escapeHtml(s.label)}</span></h4>
+      <p class="muted-text small">Mede a atratividade pelos criterios abaixo; nao e probabilidade de lucro e nao substitui a sugestao do app.${s.cap ? ` Nota calculada ${s.raw}, limitada a ${s.cap.max} porque ${escapeHtml(s.cap.why)}.` : ""}${s.partial ? ` Nota parcial (${s.criteria} de 5 criterios): pesos redistribuidos entre os disponiveis; nao equivale a uma nota completa.` : ""} Mede o ativo: stop, trailing e peso na carteira entram so na sugestao do app.</p>
       <div class="table-wrap"><table class="score-table"><thead><tr><th>Criterio</th><th class="num">Peso</th><th class="num">Pontos (0-100)</th><th>Base</th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="analysis-cols">
         <section><h4>Favorecem a nota</h4>${list(s.favorable, "Nenhum fator favoravel.")}</section>

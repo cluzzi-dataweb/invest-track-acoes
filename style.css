@@ -2196,3 +2196,7 @@ button[data-tip] { cursor: pointer; }
 .tip-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .tip-legend i { width: 8px; height: 8px; border-radius: 2px; }
 .d-sb { background: #16a34a; } .d-b { background: #4ade80; } .d-h { background: #8b9491; } .d-s { background: #f08c4a; } .d-ss { background: #f26d6d; }
+
+.score-chip.is-partial{border-style:dashed}
+.score-chip .score-partial{font-style:normal;font-size:.68em;font-weight:600;letter-spacing:.02em;margin-left:5px;padding:0 4px;border-radius:4px;background:rgba(255,255,255,.08);color:var(--muted, #9aa3ad);text-transform:uppercase}
+.tip-partial{font-weight:600;color:#e3b341;margin-right:4px}
