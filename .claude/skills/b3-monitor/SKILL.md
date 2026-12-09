@@ -19,7 +19,10 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 
 ## Decisao: um motor so
 - Toda decisao exibida sai de `lib/engine.js` (`evaluate`). Telas (central, carteira, alertas, Top 10, watchlist, Orion, analise) leem `row.decision` ou `decisionIndexFor(rows)`. Nunca escrever `finalSignal = "COMPRAR"` ou motivo fora do motor (`test/consistency.test.js` barra).
-- Precedencia (ordem das regras R01..R17): protecao valida > protecao pendente > qualidade dos dados > riscos > concentracao > atratividade > momento > consenso.
+- Precedencia (R01..R19): protecao valida > protecao pendente > qualidade dos dados > riscos > concentracao > atratividade. Media de 50 pregoes e complemento (texto e fator contra), nunca bloqueio; so RSI esticado (R13) e analistas desatualizados (R19) seguram a compra.
+- Criterios de compra = campos originais do usuario (`opportunityMinUpsidePct`/`opportunityMinAnalysts`/`opportunityRequireBuy`, padrao 25/5/sim) via `engineParamsFor`; app e avaliacao diaria leem o mesmo. Configuracao exibida sem efeito e bug.
+- Analistas chegam com estado explicito (`coverage`: ok/stale/none/failed) e `fetchedAt` = data da CONSULTA. API responde 200 com `available:false, failed` (404 apagava a diferenca). Ultimo valor bom vale ate `MAX_STALE_MS` (3 dias). O navegador nao consulta o Yahoo direto (bloqueado).
+- Rotulo de consenso so por `consensusBadge(analyst)` (contorno, lib/consensus); sugestao do app so por `decisionBadge` (preenchido). `mapRecommendation` sem votos devolve '' (nunca MANTER).
 - O texto do motivo nasce na propria regra, com os numeros que ela usou. Nada de "probabilidade", "confianca %" ou score como chance de lucro.
 - Ausencia de dado nunca e neutra: vira `DADOS INSUFICIENTES`, `AGUARDAR` ou bloqueio, nunca `MANTER`/`COMPRAR` por falta de informacao.
 - Queda de preco, faixa de recompra, preco abaixo do medio ou RSI baixo sao contexto, nunca motivo de compra sozinhos.
@@ -77,7 +80,8 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 
 ## Verificar barato
 1. `npm test` (node --test, ~0,3 s). Casos de regressao com dados controlados em `test/engine.test.js` (ITUB4, TAEE11, WEGE3, VALE3, stop atrasado, fechamento anterior, concentracao parcial, sem analistas).
-2. Navegador so no fim: vite na 5173 + API ja existente na 3333, Edge headless `--remote-debugging-port` com perfil temporario; harness compara badge de cada tela com o indice unico e permite deslocar `Date.now` para simular o pregao seguinte.
+2. Navegador so no fim: estatico proprio (porta livre, ex. 5180) + API ja existente na 3333, Edge headless `--remote-debugging-port` com perfil temporario e pagina de semente com carteira FICTICIA no localStorage; capturar 1440x900 e 390x844 (celular). Servidor que le a semente na partida precisa reiniciar apos editar a semente. Encerrar Edge/servidor pelo caminho do perfil.
+3. Layout: a regra antiga `table { min-width: 1260px }` forca rolagem; tabelas novas usam `min-width: 0`. Celular: `cards-on-mobile` + `td[data-label]` (nunca esconder coluna por posicao), colunas `minmax(0,1fr)` e `white-space: normal`, senao o cartao vaza da tela.
 
 ## Limites do usuario (permanentes)
 - Sem commit, push, deploy ou alteracao no Supabase de producao sem autorizacao especifica (cada etapa autorizada vale so para ela).

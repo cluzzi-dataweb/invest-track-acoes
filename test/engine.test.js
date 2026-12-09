@@ -37,14 +37,43 @@ test('ativo atrativo com momento favoravel e carteira comportando = COMPRAR (R14
 })
 
 // --- ITUB4: antes "ATENCAO" na coluna de status e COMPRAR no sinal final ----
-test('ITUB4: atrativo mas abaixo da media de 50 = AGUARDAR com o motivo do momento (sem contradicao)', () => {
+// 1.3.0: a media de 50 pregoes e complemento, nao bloqueio (decisao do usuario).
+test('ITUB4: atrativo e abaixo da media de 50 = COMPRAR, com a media como complemento visivel', () => {
   const r = decide(position({ quote: quote({ price: 39.15 }), history: history({ sma50: 41.2 }) }))
-  assert.equal(r.decision, DECISION.WAIT)
-  assert.equal(r.ruleId, 'R13-COMPRA-AGUARDA-MOMENTO')
-  assert.match(r.headline, /media de 50 pregoes/)
+  assert.equal(r.decision, DECISION.BUY)
+  assert.equal(r.ruleId, 'R14-COMPRA')
+  assert.match(r.headline, /Complemento: abaixo da media de 50 pregoes/)
+  assert.match(r.headline, /nao bloqueia/)
   assert.equal(r.asset.attractiveness.level, 'alta')
   assert.equal(r.asset.timing.level, 'desfavoravel')
-  assert.ok(r.conditions.some((c) => /acima da media de 50/.test(c)))
+  assert.ok(r.contrary.some((c) => /media de 50/.test(c)), 'continua como fator contra')
+})
+
+test('analistas desatualizados (consulta falhou) nunca sustentam compra (R19)', () => {
+  const r = decide(position({ analyst: { ...buyers(), stale: true, fetchedAt: '01/12 10:00' } }))
+  assert.equal(r.ruleId, 'R19-ANALISTAS-DESATUALIZADOS')
+  assert.equal(r.decision, DECISION.WAIT)
+  assert.match(r.headline, /consultado em 01\/12 10:00/)
+  assert.ok(r.data.missing.includes('consulta atual aos analistas'))
+})
+
+test('sem cobertura x falha: motivo diferente, nenhum vira recomendacao', () => {
+  const none = decide(position({ analyst: { available: false, coverage: 'none' } }))
+  const failed = decide(position({ analyst: { available: false, coverage: 'failed' } }))
+  assert.equal(none.ruleId, 'R09-SEM-ANALISTAS')
+  assert.equal(failed.ruleId, 'R09-SEM-ANALISTAS')
+  assert.match(none.headline, /Sem cobertura de analistas/)
+  assert.match(failed.headline, /Consulta aos analistas falhou/)
+})
+
+test('exigir consenso de compra: desligado, MANTER com potencial suficiente conta; VENDA nunca', () => {
+  const holdAnalyst = buyers({ distribution: { hold: 8, buy: 2 } })
+  const strict = resolveEngineConfig({})
+  const loose = resolveEngineConfig({ requireBuy: false })
+  assert.notEqual(evaluate(position({ analyst: holdAnalyst }), strict.config).decision, DECISION.BUY)
+  assert.equal(evaluate(position({ analyst: holdAnalyst }), loose.config).decision, DECISION.BUY)
+  assert.match(loose.paramsId, /-h$/)
+  assert.notEqual(evaluate(position({ analyst: sellers() }), loose.config).decision, DECISION.BUY)
 })
 
 // --- TAEE11: antes "Baixa assimetria e sinal de saida mais forte" sem a regra --
@@ -172,10 +201,11 @@ test('sem cotacao valida = DADOS INSUFICIENTES (R01)', () => {
   assert.equal(r.ruleId, 'R01-SEM-PRECO')
 })
 
-test('historico indisponivel: momento desconhecido nunca vira compra', () => {
+test('historico indisponivel: tendencia e complementar; a falta aparece nos dados (parcial)', () => {
   const r = decide(position({ history: { usable: false, reason: 'sem historico' } }))
-  assert.equal(r.ruleId, 'R13-COMPRA-AGUARDA-MOMENTO')
-  assert.equal(r.decision, DECISION.WAIT)
+  assert.equal(r.ruleId, 'R14-COMPRA')
+  assert.equal(r.data.level, 'parcial')
+  assert.ok(r.data.missing.some((m) => /historico de precos/.test(m)))
 })
 
 // --- Regressoes F0 -----------------------------------------------------------
@@ -288,8 +318,8 @@ test('R08: lucro acumulado sozinho nunca dispara realizacao', () => {
   assert.notEqual(r.decision, DECISION.REDUCE)
 })
 
-test('R13: abaixo da SMA50 afeta so o momento de entrada, com horizontes separados', () => {
-  const r = decide(position({ quote: quote({ price: 39.15 }), history: history({ sma50: 41.2 }) }))
+test('R13: so RSI esticado segura a compra; horizontes separados', () => {
+  const r = decide(position({ history: history({ rsi: 78 }) }))
   assert.match(r.headline, /nao a avaliacao de 12 meses/)
   assert.match(r.headline, /aguardar para aumentar a posicao/)
   assert.equal(r.asset.attractiveness.level, 'alta')
@@ -301,12 +331,15 @@ test('parametros do usuario: limites seguros, id dos parametros e nunca anulam p
   const def = resolveEngineConfig({})
   assert.equal(def.isDefault, true)
   assert.equal(def.paramsId, `${ENGINE_VERSION}:a15-m3`)
+  // Limites iguais aos do formulario original (minimo 1 analista, potencial >= 5%).
   const wild = resolveEngineConfig({ minAnalysts: 0, attractiveUpsidePct: 1 })
-  assert.equal(wild.config.minAnalysts, 3)
-  assert.equal(wild.config.attractiveUpsidePct, 10)
+  assert.equal(wild.config.minAnalysts, 1)
+  assert.equal(wild.config.attractiveUpsidePct, 5)
   const strict = resolveEngineConfig({ minAnalysts: 50, attractiveUpsidePct: 90 })
   assert.equal(strict.config.minAnalysts, 20)
-  assert.equal(strict.config.attractiveUpsidePct, 40)
+  assert.equal(strict.config.attractiveUpsidePct, 50)
+  const original = resolveEngineConfig({ minAnalysts: 5, attractiveUpsidePct: 25 })
+  assert.equal(original.paramsId, `${ENGINE_VERSION}:a25-m5`)
   // Configuracao mais permissiva possivel continua perdendo para o stop acionado.
   const r = evaluate(position({ quote: quote({ price: 30 }), position: { quantity: 100, avgPrice: 35, pnlPct: -14, stopLossPct: 10 } }), wild.config, wild.paramsId)
   assert.equal(r.ruleId, 'R02-PROTECAO-ACIONADA')

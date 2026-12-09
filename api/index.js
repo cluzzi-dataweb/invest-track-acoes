@@ -467,7 +467,8 @@ function mapRecommendation(value, trend) {
     return 'sell'
   }
 
-  return 'hold'
+  // Sem votos nem chave: sem recomendacao (nunca MANTER por padrao).
+  return holdVotes > 0 ? 'hold' : ''
 }
 
 function calculateUpsidePercent(currentPrice, targetPrice) {
@@ -1028,12 +1029,10 @@ export default async function handler(req, res) {
 
       const data = await getAnalystConsensusByTicker(ticker)
 
+      // 200 sempre: sem cobertura (failed=false) e falha de comunicacao (failed=true)
+      // sao estados diferentes que a tela mostra de forma diferente.
       if (!data.available) {
-        sendJson(res, 404, {
-          ticker,
-          available: false,
-          message: 'dados de analistas indisponiveis no modo local',
-        })
+        sendJson(res, 200, { ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null })
         return
       }
 

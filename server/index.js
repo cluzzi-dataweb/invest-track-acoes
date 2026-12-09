@@ -216,7 +216,8 @@ function mapRecommendation(value, trend) {
     return 'sell'
   }
 
-  return 'hold'
+  // Sem votos nem chave: sem recomendacao (nunca MANTER por padrao).
+  return holdVotes > 0 ? 'hold' : ''
 }
 
 async function getAnalystConsensusByTicker(ticker) {
@@ -243,6 +244,8 @@ async function getAnalystConsensusByTicker(ticker) {
     available: consensus.available,
     stale: consensus.stale,
     fetchedAt: consensus.fetchedAt ?? null,
+    // true = a busca falhou (diferente de "sem cobertura de analistas").
+    failed: Boolean(consensus.error),
     source: 'yahoo',
   }
 
@@ -728,12 +731,9 @@ app.get('/api/market/analyst/:ticker', async (req, res) => {
   try {
     const data = await getAnalystConsensusByTicker(ticker)
 
+    // 200 sempre: sem cobertura (failed=false) x falha de comunicacao (failed=true).
     if (!data.available) {
-      return res.status(404).json({
-        ticker,
-        available: false,
-        message: 'dados de analistas indisponiveis no modo local',
-      })
+      return res.json({ ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null })
     }
 
     return res.json(data)

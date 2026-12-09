@@ -3,6 +3,10 @@
 
 const DEFAULT_RETRIES = 3
 const DEFAULT_RETRY_DELAY_MS = 400
+// Ultimo valor bom so serve ate esta idade; depois e falha (nunca dado velho como atual).
+export const MAX_STALE_MS = 3 * 24 * 60 * 60 * 1000
+// Erro da fonte que significa "ativo sem dados de analistas" (nao e falha de rede).
+const NO_COVERAGE_ERROR = /no fundamentals|not found|no data|quote not found/i
 
 function normalizeTicker(ticker) {
   return String(ticker ?? '').trim().toUpperCase().replace(/\.SA$/i, '')
@@ -85,9 +89,11 @@ export function createAnalystSource(options = {}) {
     }
 
     const cached = lastGood.get(ticker)
-    if (cached) {
+    const age = cached ? Date.now() - Date.parse(cached.fetchedAt) : Infinity
+    if (cached && age <= MAX_STALE_MS) {
       return { ...cached, stale: true }
     }
+    const noCoverage = NO_COVERAGE_ERROR.test(String(lastError?.message ?? ''))
     return {
       ticker,
       distribution: { strongBuy: 0, buy: 0, hold: 0, sell: 0, strongSell: 0 },
@@ -97,7 +103,8 @@ export function createAnalystSource(options = {}) {
       available: false,
       fetchedAt: new Date().toISOString(),
       stale: false,
-      error: String(lastError?.message ?? 'sem dados'),
+      // sem cobertura nao e erro: a consulta respondeu, so nao ha analistas.
+      error: noCoverage ? undefined : String(lastError?.message ?? 'sem dados'),
     }
   }
 

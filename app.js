@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261209-1";
+const APP_VERSION = "20261210-1";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1398,7 +1398,6 @@ function createAppLayout() {
           </button>
         </nav>
 
-        <p class="side-foot">Sinais gerados a partir de consenso de analistas, indicadores tecnicos e da sua posicao. Nao e recomendacao de investimento.</p>
       </aside>
 
       <div class="main">
@@ -1416,6 +1415,7 @@ function createAppLayout() {
           <section class="panel" id="panel-alerts"></section>
           <section class="panel" id="panel-watchlist"></section>
           <section class="panel" id="panel-settings"></section>
+          <p class="app-foot">Cotacoes e analistas: Yahoo Finance, cotacoes com ~15 min de atraso (confirme o preco na corretora). O B3 Monitor nao executa operacoes, nao substitui as ordens de stop da corretora e nao e recomendacao de investimento.</p>
         </div>
       </div>
     </div>
@@ -1484,12 +1484,6 @@ function calculateUpside(currentPrice, targetPrice) {
   const t = toNumber(targetPrice, NaN);
   if (!Number.isFinite(c) || c <= 0 || !Number.isFinite(t) || t <= 0) return null;
   return ((t - c) / c) * 100;
-}
-
-function checkBuyMoreSignal(asset, currentPrice) {
-  const buyMorePrice = toNumber(asset.buyMorePrice, NaN);
-  if (!Number.isFinite(buyMorePrice) || buyMorePrice <= 0 || !Number.isFinite(currentPrice)) return false;
-  return currentPrice <= buyMorePrice;
 }
 
 // Gatilhos da posicao. Puro (lib/signals.js): le a maxima do trailing, nao a grava.
@@ -1588,8 +1582,9 @@ function getTrailingReviews() {
       const meta = state.trailingMeta[ticker];
       return { ticker, asset, meta, stored: toNumber(state.trailingHighs[ticker], NaN) };
     })
-    .filter((item) => item.meta && (item.meta.status === "suspect" || item.meta.status === "unverified") &&
-      Math.abs(toNumber(item.meta.value, NaN) - item.stored) < 1e-9);
+    // Toda maxima guardada que o motor nao considera confiavel vira revisao visivel
+    // (inclusive sem validacao ainda ou alterada em outro aparelho): nunca pendencia oculta.
+    .filter((item) => Number.isFinite(item.stored) && !isTrailingHighReliable(item.ticker));
 }
 
 function resolveTrailingReview(ticker, action) {
@@ -1597,8 +1592,7 @@ function resolveTrailingReview(ticker, action) {
   const asset = state.portfolio.find((a) => normalizeTicker(a.ticker) === clean);
   const meta = state.trailingMeta[clean];
   const stored = toNumber(state.trailingHighs[clean], NaN);
-  if (!meta) return;
-  if (action === "use-history" && Number.isFinite(toNumber(meta.suggestedHigh, NaN))) {
+  if (action === "use-history" && Number.isFinite(toNumber(meta?.suggestedHigh, NaN))) {
     const next = toNumber(meta.suggestedHigh, NaN);
     recordTrailingAudit({ ticker: clean, from: stored, to: next, status: "manual", reason: "usuario escolheu a maxima do historico" });
     state.trailingHighs[clean] = next;
@@ -1698,75 +1692,109 @@ function normalizeAnalystRecommendation(value) {
 
 
 
-function consensusBadge(consensus) {
-  const label = consensus?.label || "-";
-  if (!consensus || !consensus.available || label === "-") {
-    return '<span class="badge rec-na">-</span>';
-  }
-  const cls =
-    label === "COMPRA FORTE" ? "rec-strong-buy" :
-    label === "COMPRA" ? "buy" :
-    label === "MANTER" ? "hold" :
-    label === "VENDA" ? "reduce" : "sell";
-  const arrow = label === "COMPRA FORTE" ? "&#9650; " : label === "VENDA FORTE" ? "&#9660; " : "";
-  const c = consensus.components || {};
-  const tip = `${Math.round(toNumber(c.analystsCount, 0))} analistas · ` +
-    `${Math.round(toNumber(c.agreement, 0) * 100)}% concordam · ` +
-    `conviccao ${consensus.conviction}`;
-  return `<span class="badge ${cls}" title="${escapeHtml(tip)}">${arrow}${escapeHtml(label)}</span>`;
+// --- Opiniao dos analistas ----------------------------------------------------
+// Sempre separada da sugestao do app: outro formato (contorno) e o mesmo rotulo de
+// consenso em todas as telas (lib/consensus.js). Estados explicitos: atual,
+// desatualizado (ultimo valor bom), sem cobertura (comum em FII) e falha na consulta.
+// A data exibida e a da CONSULTA; a fonte nao informa a data de publicacao.
+
+const CONSENSUS_TONE = { "COMPRA FORTE": "pos", COMPRA: "pos", MANTER: "neu", VENDA: "neg", "VENDA FORTE": "neg" };
+const CONSENSUS_TEXT = { "COMPRA FORTE": "Compra forte", COMPRA: "Compra", MANTER: "Manter", VENDA: "Venda", "VENDA FORTE": "Venda forte" };
+
+function analystConsensusOf(analyst) {
+  const C = window.Consensus;
+  if (!analyst || analyst.available !== true || !C || typeof C.computeConsensus !== "function") return null;
+  const c = C.computeConsensus(analyst);
+  return c && c.available ? c : null;
 }
 
-function convictionCell(consensus) {
-  if (!consensus || !consensus.available) {
-    return '<td class="muted-text">-</td>';
-  }
-  const v = toNumber(consensus.conviction, 0);
-  const cls = v >= 65 ? "positive" : v >= 45 ? "warn-text" : "muted-text";
-  const c = consensus.components || {};
-  const tip = `Cobertura ${Math.round(toNumber(c.coverage, 0) * 100)}% · ` +
-    `Concordancia ${Math.round(toNumber(c.agreement, 0) * 100)}% · ` +
-    `Aperto do alvo ${Math.round(toNumber(c.tightness, 0) * 100)}%`;
-  return `<td class="${cls}" title="${escapeHtml(tip)}"><strong>${v}</strong></td>`;
+function analystCoverage(analyst) {
+  if (!analyst) return "unknown";
+  if (analyst.available === true) return analyst.stale ? "stale" : "ok";
+  return analyst.coverage === "none" ? "none" : analyst.coverage === "failed" ? "failed" : "unknown";
 }
 
-function recommendationBadge(rec) {
-  const raw = String(rec || "").trim();
-  const normalizedRaw = raw
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[\-_]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function analystFetchedText(analyst) {
+  return analyst?.fetchedAt ? `consultado em ${fmtDate(analyst.fetchedAt)}` : "";
+}
 
-  if (!normalizedRaw || normalizedRaw.includes("indispon") || normalizedRaw === "-") {
-    return '<span class="badge rec-na">-</span>';
+const ANALYST_STATE = {
+  none: { text: "Sem cobertura", title: "A fonte (Yahoo Finance) nao tem recomendacoes de analistas para este ativo. E comum em FIIs. Nao significa recomendacao neutra." },
+  failed: { text: "Falha na consulta", title: "Nao foi possivel consultar os analistas agora. Nova tentativa automatica na proxima atualizacao." },
+  unknown: { text: "Aguardando", title: "Consulta aos analistas ainda nao concluida." }
+};
+
+function distributionText(dist) {
+  if (!dist) return "";
+  const parts = [
+    [dist.strongBuy, "compra forte"], [dist.buy, "compra"], [dist.hold, "manter"], [dist.sell, "venda"], [dist.strongSell, "venda forte"]
+  ].filter(([n]) => toNumber(n, 0) > 0).map(([n, l]) => `${toNumber(n, 0)} ${l}`);
+  return parts.join(" · ");
+}
+
+// Barra compacta da distribuicao (compra / manter / venda).
+function distributionBar(dist) {
+  if (!dist) return "";
+  const buy = toNumber(dist.strongBuy, 0) + toNumber(dist.buy, 0);
+  const hold = toNumber(dist.hold, 0);
+  const sell = toNumber(dist.sell, 0) + toNumber(dist.strongSell, 0);
+  const total = buy + hold + sell;
+  if (!total) return "";
+  const w = (n) => `${(n / total) * 100}%`;
+  return `<span class="dist-bar" aria-hidden="true"><i class="d-buy" style="width:${w(buy)}"></i><i class="d-hold" style="width:${w(hold)}"></i><i class="d-sell" style="width:${w(sell)}"></i></span>`;
+}
+
+// Selo do consenso (contorno) + numero de analistas. Um so formato para todas as telas.
+function consensusBadge(analyst, { withCount = true } = {}) {
+  const cov = analystCoverage(analyst);
+  const c = analystConsensusOf(analyst);
+  if (!c) {
+    const st = ANALYST_STATE[cov === "ok" || cov === "stale" ? "unknown" : cov] || ANALYST_STATE.unknown;
+    return `<span class="rec rec-na" title="${escapeHtml(st.title)}">${escapeHtml(st.text)}</span>`;
   }
+  const n = Math.round(toNumber(analyst.analystsCount, 0) || toNumber(c.components?.distTotal, 0));
+  const tip = [
+    `Consenso de ${n} analista(s)`,
+    distributionText(analyst.distribution),
+    analystFetchedText(analyst),
+    cov === "stale" ? "desatualizado: a ultima consulta falhou" : ""
+  ].filter(Boolean).join(" · ");
+  return `<span class="rec rec-${CONSENSUS_TONE[c.label] || "neu"}${cov === "stale" ? " rec-stale" : ""}" title="${escapeHtml(tip)}">${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</span>${withCount && n ? `<span class="rec-n">${n} anal.</span>` : ""}${cov === "stale" ? '<span class="rec-flag" title="A ultima consulta falhou; mostrando o valor anterior">desatualizado</span>' : ""}`;
+}
 
-  if (normalizedRaw === "strong buy" || normalizedRaw === "strongbuy" || normalizedRaw === "compra forte") {
-    return '<span class="badge rec-strong-buy">&#9650; COMPRA FORTE</span>';
+// Potencial ate o preco-alvo medio (so com alvo e preco validos).
+function upsideCell(upside, analyst) {
+  if (!Number.isFinite(upside)) return '<td class="muted-text">-</td>';
+  const target = toNumber(analyst?.targetMean, NaN);
+  const title = Number.isFinite(target) ? `Preco-alvo medio ${fmtCurrency(target)}` : "";
+  return `<td class="${upside >= 0 ? "positive" : "negative"}" title="${escapeHtml(title)}">${fmtPct(upside)}</td>`;
+}
+
+// Bloco completo para o painel de analise.
+function analystSection(analyst, price) {
+  const cov = analystCoverage(analyst);
+  const c = analystConsensusOf(analyst);
+  if (!c) {
+    const st = ANALYST_STATE[cov === "ok" || cov === "stale" ? "unknown" : cov] || ANALYST_STATE.unknown;
+    return `<section class="analyst-box"><h4>Opiniao dos analistas</h4><p><span class="rec rec-na">${escapeHtml(st.text)}</span></p><p class="muted-text">${escapeHtml(st.title)}</p></section>`;
   }
-
-  const normalizedClass = normalizeAnalystRecommendation(raw);
-
-  if (normalizedClass === "COMPRAR") {
-    return '<span class="badge rec-buy">&#9650; COMPRA</span>';
-  }
-
-  if (normalizedClass === "MANTER") {
-    return '<span class="badge rec-hold">&#9654; MANTER</span>';
-  }
-
-  if (normalizedClass === "REDUZIR") {
-    return '<span class="badge rec-reduce">&#9660; REDUZIR</span>';
-  }
-
-  if (normalizedClass === "VENDER") {
-    return '<span class="badge rec-sell">&#9660; VENDA</span>';
-  }
-
-  // Unknown value — show as-is with a neutral badge
-  return `<span class="badge rec-hold">${escapeHtml(raw)}</span>`;
+  const target = toNumber(analyst.targetMean, NaN);
+  const low = toNumber(analyst.targetMin, NaN);
+  const high = toNumber(analyst.targetMax, NaN);
+  const upside = Number.isFinite(target) && Number.isFinite(price) && price > 0 ? (target / price - 1) * 100 : NaN;
+  const n = Math.round(toNumber(analyst.analystsCount, 0) || toNumber(c.components?.distTotal, 0));
+  return `
+    <section class="analyst-box">
+      <h4>Opiniao dos analistas</h4>
+      <div class="analyst-head">${consensusBadge(analyst, { withCount: false })}<span>${n} analista(s)</span></div>
+      ${analyst.distribution ? `<div class="analyst-dist">${distributionBar(analyst.distribution)}<span class="muted-text">${escapeHtml(distributionText(analyst.distribution) || "-")}</span></div>` : ""}
+      <dl class="analyst-grid">
+        <div><dt>Preco-alvo medio</dt><dd>${fmtCurrency(target)}</dd></div>
+        <div><dt>Faixa dos alvos</dt><dd>${Number.isFinite(low) || Number.isFinite(high) ? `${fmtCurrency(low)} a ${fmtCurrency(high)}` : "-"}</dd></div>
+        <div><dt>Potencial</dt><dd class="${Number.isFinite(upside) ? (upside >= 0 ? "positive" : "negative") : ""}">${fmtPct(upside)}</dd></div>
+      </dl>
+      <p class="muted-text">${analyst.fetchedAt ? `Consulta: ${fmtDate(analyst.fetchedAt)}` : "Consulta: horario nao informado"}${cov === "stale" ? " (desatualizado: a ultima consulta falhou)" : ""}. A fonte nao informa quando cada recomendacao foi publicada.</p>
+    </section>`;
 }
 
 function alertPriorityBadge(priority) {
@@ -2220,89 +2248,34 @@ async function fetchHistoricalData(ticker) {
   }
 }
 
+// Opiniao dos analistas pela API (o navegador nao consulta o Yahoo direto: era
+// bloqueado e so gerava requisicoes inuteis). Falha de comunicacao vira estado
+// "failed" (nova tentativa em 60 s); sem cobertura e consulta ok ficam 4 min.
 async function fetchAnalystData(ticker) {
   const cleanTicker = normalizeTicker(ticker);
   const cache = state.analystCache.get(cleanTicker);
-  if (cache && Date.now() - cache.fetchedAt < 240000) {
+  const ttl = cache?.data?.coverage === "failed" ? 60000 : 240000;
+  if (cache && Date.now() - cache.fetchedAt < ttl) {
     return cache.data;
   }
 
+  let data;
   try {
     const analystBase = String(state.settings.backendAnalystEndpoint || "/api/market/analyst").trim();
     const endpoint = isAbsoluteHttpUrl(analystBase)
       ? `${analystBase.replace(/\/$/, "")}/${encodeURIComponent(cleanTicker)}`
       : `${normalizeApiPath(analystBase)}/${encodeURIComponent(cleanTicker)}`;
     const payload = await fetchApiJson(endpoint);
-    const data = window.Evaluation.analystFromApi(payload, cleanTicker);
-    state.analystCache.set(cleanTicker, { data, fetchedAt: Date.now() });
-    return data;
+    data = window.Evaluation.analystFromApi(payload, cleanTicker);
   } catch {
-    // fallback below
+    // Mantem o ultimo valor bom desta sessao, marcado como desatualizado (nunca como atual).
+    const prev = cache?.data;
+    data = prev && prev.available
+      ? { ...prev, stale: true, coverage: "stale" }
+      : window.Evaluation.analystUnavailable(cleanTicker, "failed");
   }
-
-  try {
-    const summary = await fetchJson(
-      `https://query2.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(toYahooTicker(cleanTicker))}?modules=financialData,recommendationTrend`
-    );
-
-    const result = summary?.quoteSummary?.result?.[0] || {};
-    const financialData = result.financialData || {};
-    const recommendationTrend = result.recommendationTrend?.trend?.[0] || {};
-    const strongBuyVotes = toNumber(recommendationTrend.strongBuy, 0);
-    const plainBuyVotes = toNumber(recommendationTrend.buy, 0);
-    const buy = strongBuyVotes + plainBuyVotes;
-    const hold = toNumber(recommendationTrend.hold, 0);
-    const sell = toNumber(recommendationTrend.sell, 0) + toNumber(recommendationTrend.strongSell, 0);
-
-    let recommendation = "hold";
-    if (strongBuyVotes > 0 && strongBuyVotes >= plainBuyVotes && strongBuyVotes > hold && strongBuyVotes > sell) {
-      recommendation = "strong buy";
-    } else if (buy > hold && buy > sell) {
-      recommendation = "buy";
-    } else if (sell > buy && sell > hold) {
-      recommendation = "sell";
-    }
-
-    const data = {
-      ticker: cleanTicker,
-      targetMean: toNumber(financialData.targetMeanPrice?.raw, NaN),
-      targetMin: toNumber(financialData.targetLowPrice?.raw, NaN),
-      targetMax: toNumber(financialData.targetHighPrice?.raw, NaN),
-      distribution: {
-        strongBuy: strongBuyVotes,
-        buy: plainBuyVotes,
-        hold,
-        sell: toNumber(recommendationTrend.sell, 0),
-        strongSell: toNumber(recommendationTrend.strongSell, 0),
-      },
-      recommendation,
-      recommendationRaw: recommendation,
-      analystsCount: toNumber(financialData.numberOfAnalystOpinions?.raw, 0),
-      stale: false,
-      available: true,
-      source: "yahoo-summary"
-    };
-
-    if (!Number.isFinite(data.targetMean) && !Number.isFinite(data.targetMin) && !Number.isFinite(data.targetMax)) {
-      throw new Error("analyst unavailable");
-    }
-
-    state.analystCache.set(cleanTicker, { data, fetchedAt: Date.now() });
-    return data;
-  } catch {
-    const unavailable = {
-      ticker: cleanTicker,
-      targetMean: NaN,
-      targetMin: NaN,
-      targetMax: NaN,
-      recommendation: state.settings.localModeAnalystMessage,
-      analystsCount: 0,
-      available: false,
-      source: "unavailable"
-    };
-    state.analystCache.set(cleanTicker, { data: unavailable, fetchedAt: Date.now() });
-    return unavailable;
-  }
+  state.analystCache.set(cleanTicker, { data, fetchedAt: Date.now() });
+  return data;
 }
 
 async function fetchTop10Analysts() {
@@ -2602,16 +2575,7 @@ async function updateAllData() {
         : [];
       const analyst = analystResult.status === "fulfilled" && analystResult.value
         ? analystResult.value
-        : {
-            ticker,
-            targetMean: NaN,
-            targetMin: NaN,
-            targetMax: NaN,
-            recommendation: state.settings.localModeAnalystMessage,
-            analystsCount: 0,
-            available: false,
-            source: "unavailable"
-          };
+        : window.Evaluation.analystUnavailable(ticker, "failed");
       const inPortfolio = state.portfolio.find((item) => normalizeTicker(item.ticker) === ticker);
 
       if (!Number.isFinite(toNumber(quote?.price, NaN)) || toNumber(quote?.price, 0) <= 0) {
@@ -2784,12 +2748,7 @@ function getComputedPortfolioRows() {
   const rows = state.portfolio.map((asset) => {
     const ticker = normalizeTicker(asset.ticker);
     const quote = state.quoteCache.get(ticker)?.data || {};
-    const analyst = state.analystCache.get(ticker)?.data || {
-      targetMean: NaN,
-      recommendation: state.settings.localModeAnalystMessage,
-      available: false,
-      analystsCount: 0
-    };
+    const analyst = state.analystCache.get(ticker)?.data || { targetMean: NaN, recommendation: "-", available: false, analystsCount: 0 };
 
     // Cotacao classificada (F0/F0.1): o preco medio nunca entra como cotacao.
     const market = getMarketSnapshot(ticker);
@@ -2886,10 +2845,10 @@ function engineAnalystInput(analyst) {
 function noEngineResult(ticker, context) {
   return {
     engineVersion: "-", ticker, context, ruleId: "SEM-MOTOR", decision: "DADOS INSUFICIENTES",
-    headline: "Motor de decisao indisponivel: recarregue a pagina", horizon: "-", conditions: [], favorable: [], contrary: [],
+    headline: "Sugestoes indisponiveis: recarregue a pagina", horizon: "-", conditions: [], favorable: [], contrary: [],
     asset: { attractiveness: { level: "indeterminada", label: "Nao avaliada", reason: "-" }, timing: { level: "indeterminado", label: "Nao avaliado", reason: "-" } },
     position: null, risk: { level: "nao-avaliado", label: "Nao avaliado", reason: "-" },
-    data: { level: "insuficiente", label: "Insuficiente", reason: "-", used: [], missing: ["motor de decisao"] },
+    data: { level: "insuficiente", label: "Insuficiente", reason: "-", used: [], missing: ["modulo de sugestoes"] },
     protections: { triggered: [], pending: [], unverified: [], items: [] }, upsidePct: NaN
   };
 }
@@ -2898,11 +2857,11 @@ function noEngineResult(ticker, context) {
 // sempre dentro dos limites seguros). O id vai para o historico de decisoes.
 let _engineParamsCache = { key: null, value: null };
 function engineParams() {
-  const E = window.Engine;
-  const user = { minAnalysts: state.settings.engineMinAnalysts, attractiveUpsidePct: state.settings.engineAttractiveUpsidePct };
-  const key = JSON.stringify(user);
-  if (!E || typeof E.resolveEngineConfig !== "function") return null;
-  if (_engineParamsCache.key !== key) _engineParamsCache = { key, value: E.resolveEngineConfig(user) };
+  const Ev = window.Evaluation;
+  if (!Ev || typeof Ev.engineParamsFor !== "function") return null;
+  const s = state.settings;
+  const key = JSON.stringify([s.opportunityMinUpsidePct, s.opportunityMinAnalysts, s.opportunityRequireBuy]);
+  if (_engineParamsCache.key !== key) _engineParamsCache = { key, value: Ev.engineParamsFor(s) };
   return _engineParamsCache.value;
 }
 
@@ -3160,7 +3119,8 @@ function finalizeUpdateCycle(cycle) {
   for (const [ticker, entry] of cycle) {
     const row = byTicker.get(ticker);
     if (row && entry.triggerValid && row.decision.ruleId === "R14-COMPRA") {
-      addAlert({ ticker, type: "oportunidade analistas", message: `${ticker}: ${row.decision.headline}`, priority: "media" });
+      const att = row.decision.asset?.attractiveness || {};
+      addAlert({ ticker, type: "oportunidade analistas", message: `${ticker}: sugestao de compra · potencial ${fmtPct(att.upsidePct)} · ${toNumber(att.analystsCount, 0)} analistas`, priority: "media" });
       entry.fired.push("oportunidade analistas");
     }
     reconcileTickerAlerts(ticker, entry.fired, entry.triggerValid);
@@ -3171,100 +3131,262 @@ function finalizeUpdateCycle(cycle) {
 // --- Central de decisoes (pagina inicial) -----------------------------------
 
 const ATTENTION_RULES = new Set(["R02-PROTECAO-ACIONADA", "R03-PROTECAO-PENDENTE", "R04-TRAILING-NAO-VALIDADO", "R05-ANALISTAS-SAIDA", "R06-ANALISTAS-NEGATIVO", "R07-CONCENTRACAO-EXCESSO", "R08-REALIZACAO"]);
-const WAIT_WORTH_SHOWING = new Set(["R10-COMPRA-BLOQ-PROTECAO", "R12-COMPRA-BLOQ-NAO-CONFIRMADA", "R13-COMPRA-AGUARDA-MOMENTO"]);
+const WAIT_WORTH_SHOWING = new Set(["R10-COMPRA-BLOQ-PROTECAO", "R12-COMPRA-BLOQ-NAO-CONFIRMADA", "R19-ANALISTAS-DESATUALIZADOS", "R13-COMPRA-AGUARDA-MOMENTO"]);
 
 // Mesma regra para a lista da central e o indicador "Pedem acao".
 function needsAttention(result) {
   return ATTENTION_RULES.has(result.ruleId) || result.risk.level === "alto" || result.ruleId === "R01-SEM-PRECO";
 }
 
-function hubItem(item, { showSource = true } = {}) {
+// --- Carteira (tela principal) ------------------------------------------------
+// Ordem: o que pede atencao (so quando ha algo) -> carteira -> radar e mudancas.
+// A sugestao do app sai do mesmo motor em todas as telas; a opiniao dos analistas
+// aparece separada, com outro formato.
+
+function attentionItem(item) {
   const r = item.result;
-  const meta = DECISION_META[r.decision] || DECISION_META.MANTER;
   return `
-    <li class="hub-item tone-${meta.cls}" data-analyze="${escapeHtml(item.ticker)}" tabindex="0" role="button" title="Ver analise completa">
+    <li class="att-item" data-analyze="${escapeHtml(item.ticker)}" tabindex="0" role="button" title="Ver detalhes">
       <span class="ticker-chip">${escapeHtml(item.ticker)}</span>
-      <div class="hub-item-main">
-        <div class="hub-item-head">${decisionBadge(r)}${showSource ? `<span class="hub-source">${SOURCE_LABEL[item.source] || ""}</span>` : ""}${quoteTagFor(item.quoteState)}</div>
-        <div class="hub-item-text">${escapeHtml(r.headline)}</div>
-      </div>
-      <div class="hub-item-side">${Number.isFinite(item.price) ? fmtCurrency(item.price) : "-"}</div>
+      ${decisionBadge(r)}
+      <span class="att-text">${escapeHtml(r.headline)}</span>
     </li>`;
 }
 
-function hubChips(items, emptyText) {
-  if (!items.length) return `<span class="muted-text">${escapeHtml(emptyText)}</span>`;
-  return items.map((item) => `<button type="button" class="hub-chip" data-analyze="${escapeHtml(item.ticker)}" title="${escapeHtml(item.result.headline)}">${escapeHtml(item.ticker)}</button>`).join("");
-}
-
-function renderDecisionHub(rows) {
+function renderAttention(rows) {
   const E = window.Engine;
   const index = decisionIndexFor(rows);
-  const all = [...index.values()];
+  const positions = [...index.values()].filter((i) => i.source === "carteira");
   const byRelevance = (a, b) => (E ? E.relevance(a.result) - E.relevance(b.result) : 0) || toNumber(b.row?.weightPct, 0) - toNumber(a.row?.weightPct, 0);
-  const positions = all.filter((i) => i.source === "carteira");
-
-  // Atencao: protecoes/saidas, risco alto e posicoes sem dados criticos (nunca escondidos).
   const attention = positions.filter((i) => needsAttention(i.result)).sort(byRelevance);
-  const attentionTickers = new Set(attention.map((i) => i.ticker));
-  // Revisao do trailing so vira item proprio se o ativo ainda nao esta na lista.
-  const reviews = getTrailingReviews().filter((rv) => !attentionTickers.has(rv.ticker));
-  const opportunities = all.filter((i) => i.result.decision === "COMPRAR").sort(byRelevance);
-  const shown = new Set([...attention, ...opportunities].map((i) => i.ticker));
-  const risks = positions.filter((i) => !shown.has(i.ticker) && (i.result.risk.level === "alto" || i.result.risk.level === "moderado"))
-    .sort((a, b) => (a.result.risk.level === "alto" ? 0 : 1) - (b.result.risk.level === "alto" ? 0 : 1));
-  const waiting = all.filter((i) => !shown.has(i.ticker) && i.result.decision === "AGUARDAR" && (i.source === "carteira" || WAIT_WORTH_SHOWING.has(i.result.ruleId)));
-  const hold = positions.filter((i) => i.result.decision === "MANTER");
-  const noData = positions.filter((i) => i.result.decision === "DADOS INSUFICIENTES" && !shown.has(i.ticker));
-  const watchNoData = all.filter((i) => i.source !== "carteira" && i.result.decision === "DADOS INSUFICIENTES").length;
-
-  const H = window.DecisionHistory;
-  const changes = H ? H.changesSince(state.decisionHistory, state.previousVisitAt).filter((c) => index.has(c.ticker)).slice(0, 5) : [];
-
-  const quiet = !attention.length && !opportunities.length && !reviews.length && !risks.length && !noData.length && !state.decisionHistoryWarning;
-  // "Nada pede atencao" so quando nao ha protecao, risco, dado critico faltando nem oportunidade.
-  const attentionHtml = quiet
-    ? `<div class="suggest-empty"><strong>Nada pede sua atencao agora.</strong><span class="muted-text">Nenhuma protecao atingida, nenhum risco relevante, nenhum dado critico faltando e nenhuma oportunidade fundamentada. Nao ha recomendacao so para preencher a lista.</span></div>`
-    : !attention.length && !reviews.length
-      ? `<p class="muted-text">Nenhuma protecao atingida nem saida recomendada. Veja abaixo os riscos e dados que merecem acompanhamento.</p>`
-      : `<ul class="hub-list">${attention.map((i) => hubItem(i, { showSource: false })).join("")}${reviews.map((rv) => `
-        <li class="hub-item tone-wait" data-goto-tab="alerts" tabindex="0" role="button">
-          <span class="ticker-chip">${escapeHtml(rv.ticker)}</span>
-          <div class="hub-item-main"><div class="hub-item-head"><span class="badge wait">REVISAR</span></div>
-          <div class="hub-item-text">Maxima do trailing nao confirmada: o trailing deste ativo nao dispara ate voce revisar.</div></div>
-          <div class="hub-item-side">Abrir</div>
-        </li>`).join("")}</ul>`;
-
-  const changesHtml = changes.length
-    ? `<ul class="hub-changes">${changes.map((c) => `<li data-analyze="${escapeHtml(c.ticker)}" tabindex="0" role="button"><span class="mono">${escapeHtml(c.ticker)}</span> ${escapeHtml(c.previousDecision)} &rarr; <strong>${escapeHtml(c.decision)}</strong> <span class="muted-text">${fmtDate(c.at)}</span></li>`).join("")}</ul>`
-    : `<span class="muted-text">Nenhuma mudanca de recomendacao desde ${state.previousVisitAt ? `a ultima visita (${fmtDate(state.previousVisitAt)})` : "o primeiro uso"}.</span>`;
-
+  const shown = new Set(attention.map((i) => i.ticker));
+  const reviews = getTrailingReviews().filter((rv) => !shown.has(rv.ticker));
+  if (!attention.length && !reviews.length && !state.decisionHistoryWarning) return "";
   return `
-    <div class="hub">
-      <section class="surface hub-main">
-        <div class="eyebrow">Precisa da sua atencao hoje</div>
-        ${state.decisionHistoryWarning ? `<p class="warn-text">${escapeHtml(state.decisionHistoryWarning)}</p>` : ""}
-        ${attentionHtml}
-        ${opportunities.length ? `<div class="eyebrow hub-sub">Oportunidades fundamentadas</div><ul class="hub-list">${opportunities.slice(0, 5).map((i) => hubItem(i)).join("")}</ul>` : `<div class="eyebrow hub-sub">Oportunidades fundamentadas</div><span class="muted-text">Nenhuma agora: compra so aparece com atratividade alta, momento favoravel e espaco na carteira.</span>`}
-        ${risks.length ? `<div class="eyebrow hub-sub">Riscos relevantes</div><ul class="hub-risks">${risks.slice(0, 5).map((i) => `<li data-analyze="${escapeHtml(i.ticker)}" tabindex="0" role="button"><span class="mono">${escapeHtml(i.ticker)}</span> <span class="level-pill tone-${LEVEL_TONE[i.result.risk.level] || "unk"}">Risco ${escapeHtml(i.result.risk.label.toLowerCase())}</span> <span class="muted-text">${escapeHtml(i.result.risk.reason)}</span></li>`).join("")}</ul>` : ""}
-        <p class="hub-disclaimer">Cotacoes do Yahoo Finance com atraso de ~15 min. Gatilhos sao identificados com esse atraso: confirme o preco na corretora. O B3 Monitor nao substitui as ordens de stop da sua corretora e nao executa operacoes.</p>
-      </section>
-      <section class="surface hub-side">
-        <div class="eyebrow">O que mudou</div>
-        ${changesHtml}
-        <div class="eyebrow hub-sub">Manter (${hold.length})</div>
-        <div class="hub-chips">${hubChips(hold, "Nenhuma posicao em manter.")}</div>
-        <div class="eyebrow hub-sub">Aguardar (${waiting.length})</div>
-        <div class="hub-chips">${hubChips(waiting, "Nada aguardando condicao.")}</div>
-        <div class="eyebrow hub-sub">Sem dados suficientes (${noData.length})</div>
-        <div class="hub-chips">${hubChips(noData, positions.some((i) => i.result.decision === "DADOS INSUFICIENTES") ? "Ja listadas acima em Precisa da sua atencao." : "Todas as posicoes tem dados para avaliar.")}</div>
-        ${watchNoData ? `<p class="muted-text">${watchNoData} ativo(s) da watchlist/Top 10 sem dados para avaliar.</p>` : ""}
-        ${renderWeightMap(rows)}
-      </section>
-    </div>`;
+    <section class="surface attention">
+      <div class="eyebrow">Precisa da sua atencao</div>
+      ${state.decisionHistoryWarning ? `<p class="warn-text">${escapeHtml(state.decisionHistoryWarning)}</p>` : ""}
+      <ul class="att-list">
+        ${attention.slice(0, 6).map(attentionItem).join("")}
+        ${reviews.map((rv) => `
+          <li class="att-item" data-goto-tab="alerts" tabindex="0" role="button">
+            <span class="ticker-chip">${escapeHtml(rv.ticker)}</span>
+            <span class="badge wait">VALIDAR</span>
+            <span class="att-text">Trailing stop pendente de validacao: a maxima guardada nao foi confirmada e o trailing nao dispara ate voce revisar (aba Alertas).</span>
+          </li>`).join("")}
+      </ul>
+    </section>`;
 }
 
-// --- Analise individual do ativo ---------------------------------------------
+// Radar de oportunidades (recuperado do app original): ativos da carteira, watchlist
+// e Top 10 com analistas favoraveis, do maior potencial para o menor. Nao ha score
+// inventado: so consenso, numero de analistas, potencial e a sugestao do app.
+function radarItems(rows) {
+  const index = decisionIndexFor(rows);
+  return [...index.values()]
+    .filter((i) => {
+      const att = i.result.asset?.attractiveness;
+      return att && att.coverageOk && (att.level === "alta" || att.level === "moderada") && Number.isFinite(att.upsidePct);
+    })
+    .sort((a, b) => (b.result.decision === "COMPRAR") - (a.result.decision === "COMPRAR") || b.result.asset.attractiveness.upsidePct - a.result.asset.attractiveness.upsidePct);
+}
+
+function renderRadar(rows) {
+  const all = radarItems(rows);
+  const onlyBuy = state.radarOnlyBuy === true;
+  const items = (onlyBuy ? all.filter((i) => i.result.decision === "COMPRAR") : all).slice(0, 8);
+  const buyCount = all.filter((i) => i.result.decision === "COMPRAR").length;
+  const p = engineParams();
+  const crit = p ? `potencial de +${p.config.attractiveUpsidePct}% ou mais, pelo menos ${p.config.minAnalysts} analista(s)${p.config.requireBuy ? " e consenso de compra" : ""}` : "";
+  const body = items.length
+    ? `<div class="table-wrap"><table class="radar-table cards-on-mobile"><thead><tr><th>Ativo</th><th>Analistas</th><th>Potencial</th><th>Sugestao do app</th></tr></thead><tbody>
+        ${items.map((i) => `<tr>
+          <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(i.ticker)}">${escapeHtml(i.ticker)}</button> <span class="muted-text">${SOURCE_LABEL[i.source] || ""}</span></td>
+          <td data-label="Analistas">${consensusBadge(i.analyst)}</td>
+          ${upsideCell(i.result.asset.attractiveness.upsidePct, i.analyst).replace("<td", '<td data-label="Potencial"')}
+          <td data-label="Sugestao do app" title="${escapeHtml(i.result.headline)}">${decisionBadge(i.result)}</td>
+        </tr>`).join("")}
+      </tbody></table></div>`
+    : `<p class="muted-text">${onlyBuy ? "Nenhum ativo com sugestao de compra agora." : "Nenhum ativo com analistas favoraveis entre carteira, watchlist e Top 10."}</p>`;
+  return `
+    <section class="surface radar">
+      <div class="section-head">
+        <h3>Radar de oportunidades</h3>
+        <div class="seg">
+          <button type="button" class="${onlyBuy ? "" : "active"}" data-radar="all">Atrativos (${all.length})</button>
+          <button type="button" class="${onlyBuy ? "active" : ""}" data-radar="buy">Comprar (${buyCount})</button>
+        </div>
+      </div>
+      ${body}
+      ${crit ? `<p class="muted-text small">Seus criterios: ${escapeHtml(crit)} (Configuracoes).</p>` : ""}
+    </section>`;
+}
+
+function renderChanges(rows) {
+  const index = decisionIndexFor(rows);
+  const H = window.DecisionHistory;
+  const changes = H ? H.changesSince(state.decisionHistory, state.previousVisitAt).filter((c) => index.has(c.ticker)).slice(0, 5) : [];
+  const list = changes.length
+    ? `<ul class="changes">${changes.map((c) => `<li data-analyze="${escapeHtml(c.ticker)}" tabindex="0" role="button"><span class="mono">${escapeHtml(c.ticker)}</span> ${escapeHtml((DECISION_META[c.previousDecision] || {}).label || c.previousDecision)} &rarr; <strong>${escapeHtml((DECISION_META[c.decision] || {}).label || c.decision)}</strong> <span class="muted-text">${fmtDate(c.at)}</span></li>`).join("")}</ul>`
+    : `<p class="muted-text">Nenhuma mudanca de sugestao desde ${state.previousVisitAt ? `a ultima visita (${fmtDate(state.previousVisitAt)})` : "o primeiro uso"}.</p>`;
+  return `
+    <section class="surface side-info">
+      <h3>O que mudou</h3>
+      ${list}
+      ${renderWeightMap(rows)}
+    </section>`;
+}
+
+function trailingPendingTag(result) {
+  return result?.protections?.unverified?.includes("trailing")
+    ? ' <button type="button" class="pending-tag" data-goto-tab="alerts" title="A maxima do trailing nao foi confirmada: o trailing nao dispara ate voce revisar">Trailing: validar</button>'
+    : "";
+}
+
+function portfolioRowHtml(row) {
+  const ticker = normalizeTicker(row.asset.ticker);
+  const tone = (DECISION_META[row.decision.decision] || DECISION_META.MANTER).cls;
+  const qs = row.quoteState || { status: "unavailable", label: "Indisponivel" };
+  const quoteTag = qs.triggerValid ? "" : ` <span class="quote-tag quote-${qs.status}">${escapeHtml(qs.label)}</span>`;
+  const quoteTime = row.quote?.quoteTime ? ` (${fmtDate(row.quote.quoteTime)})` : "";
+  const priceTitle = `Cotacao: ${qs.label}${quoteTime}${qs.triggerValid ? "" : qs.analysisValid ? " — vale para analise, nao dispara gatilhos" : " — nao gera sugestoes"}`;
+  const buyMore = toNumber(row.asset.buyMorePrice, NaN);
+  const inBuyZone = Number.isFinite(row.currentPrice) && Number.isFinite(buyMore) && row.currentPrice <= buyMore;
+  const pnlCls = !Number.isFinite(row.pnlValue) ? "" : row.pnlValue >= 0 ? "positive" : "negative";
+  const name = row.asset.name || row.quote?.name || "";
+  return `
+    <tr class="portfolio-row tone-${tone}">
+      <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}</td>
+      <td class="num" data-label="Quantidade">${fmtNumber(toNumber(row.asset.quantity), 0)}</td>
+      <td class="num" data-label="Preco medio">${fmtCurrency(toNumber(row.asset.avgPrice))}</td>
+      <td class="num ${inBuyZone ? "positive" : ""}" data-label="Cotacao" title="${escapeHtml(priceTitle)}${inBuyZone ? ` · na sua faixa para comprar mais (${fmtCurrency(buyMore)})` : ""}">${Number.isFinite(row.currentPrice) ? fmtCurrency(row.currentPrice) : "-"}${quoteTag}</td>
+      <td class="num" data-label="Posicao" title="Investido ${fmtCurrency(row.investedValue)}">${fmtCurrency(row.currentValue)}</td>
+      <td class="num ${pnlCls}" data-label="Resultado">${fmtCurrency(row.pnlValue)}<span class="sub">${fmtPct(row.pnlPct)}</span></td>
+      <td class="cell-rec" data-label="Analistas">${consensusBadge(row.analyst)}</td>
+      ${upsideCell(row.upsidePct, row.analyst).replace("<td", '<td data-label="Potencial"')}
+      <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(row.decision.headline)}">${decisionBadge(row.decision)}${trailingPendingTag(row.decision)}</td>
+      <td class="cell-actions">
+        <button type="button" class="small" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar compra adicional">Comprei</button>
+        <button type="button" class="small" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar venda (parcial ou total)">Vendi</button>
+      </td>
+    </tr>`;
+}
+
+function portfolioFormHtml() {
+  return `
+    <form id="portfolioForm" class="surface asset-form" ${state.portfolioFormOpen ? "" : "hidden"}>
+      <div class="section-head"><h3 id="portfolioFormTitle">${state.portfolioFormEditing ? `Editar ${escapeHtml(state.portfolioFormEditing)}` : "Adicionar ativo"}</h3></div>
+      <input type="hidden" name="id" />
+      <div class="form-grid">
+        <div class="field"><label>Ticker</label><input name="ticker" required placeholder="PETR4" maxlength="12" /></div>
+        <div class="field"><label>Nome</label><input name="name" required placeholder="Petrobras" /></div>
+        <div class="field"><label>Quantidade</label><input name="quantity" type="number" min="1" step="1" required /></div>
+        <div class="field"><label>Preco medio</label><input name="avgPrice" type="number" min="0" step="0.01" required /></div>
+        <div class="field"><label>Preco para comprar mais</label><input name="buyMorePrice" type="number" min="0" step="0.01" required /></div>
+        <div class="field"><label>Preco de venda desejado (opcional)</label><input name="sellTargetPrice" type="number" min="0" step="0.01" /></div>
+        <div class="field"><label>Trailing stop % (opcional)</label><input name="trailingStop" type="number" min="0" step="0.1" /></div>
+        <div class="field"><label>Stop loss % (opcional)</label><input name="stopLoss" type="number" min="0" step="0.1" /></div>
+        <div class="field span-4"><label>Observacoes</label><textarea name="notes" placeholder="Contexto da sua estrategia"></textarea></div>
+      </div>
+      <div class="actions">
+        <button class="primary" type="submit">Salvar ativo</button>
+        <button type="button" id="btnPortfolioClear">Cancelar</button>
+      </div>
+    </form>`;
+}
+
+// Abre o formulario recolhido (novo ativo ou edicao) e leva o foco ate ele.
+function openPortfolioForm({ editing = "" } = {}) {
+  state.portfolioFormOpen = true;
+  state.portfolioFormEditing = editing;
+  const form = document.getElementById("portfolioForm");
+  if (!form) return;
+  form.hidden = false;
+  const title = document.getElementById("portfolioFormTitle");
+  if (title) title.textContent = editing ? `Editar ${editing}` : "Adicionar ativo";
+  form.scrollIntoView({ behavior: "smooth", block: "start" });
+  form.querySelector(editing ? 'input[name="quantity"]' : 'input[name="ticker"]')?.focus();
+}
+
+function closePortfolioForm() {
+  state.portfolioFormOpen = false;
+  state.portfolioFormEditing = "";
+  const form = document.getElementById("portfolioForm");
+  if (!form) return;
+  form.reset();
+  const hidden = form.querySelector('input[name="id"]');
+  if (hidden) hidden.value = "";
+  form.hidden = true;
+}
+
+function renderPortfolioPanel(rows) {
+  const panel = document.getElementById("panel-portfolio");
+  if (!panel) return;
+
+  // Re-render automatico nao apaga o que ja foi digitado no formulario aberto.
+  const prevForm = document.getElementById("portfolioForm");
+  const draft = prevForm && state.portfolioFormOpen ? [...new FormData(prevForm).entries()] : null;
+
+  const recoveryNotice = state.portfolio.length === 0 && !state.session.user
+    ? `
+    <div class="card recovery-notice">
+      <strong>Sua carteira esta vazia neste navegador.</strong>
+      <p class="muted-text">Se voce ja tinha ativos cadastrados (por exemplo, antes de limpar o cache), entre na sua conta para recuperar da nuvem ou importe um arquivo de backup. Faca isso antes de cadastrar novos ativos.</p>
+      <div class="recovery-actions">
+        <button type="button" class="primary" data-action="recover-login">Entrar na conta</button>
+        <button type="button" data-action="recover-import">Importar backup</button>
+      </div>
+    </div>`
+    : "";
+
+  panel.innerHTML = `
+    ${recoveryNotice}
+    ${rows.length ? renderAttention(rows) : ""}
+    <section class="surface positions">
+      <div class="section-head">
+        <h2 class="panel-title">Posicoes <span class="muted-text">(${rows.length})</span></h2>
+        <div class="head-actions">
+          <button type="button" class="primary" id="btnAddAsset">+ Adicionar ativo</button>
+          <button type="button" id="btnUpdateNow" title="Busca cotacoes e analistas agora (a atualizacao tambem e automatica)">Atualizar</button>
+        </div>
+      </div>
+      <p class="legend"><span class="rec rec-neu">Analistas</span> opiniao do mercado (consenso) <span class="legend-sep">·</span> <span class="badge hold">Sugestao do app</span> leitura do app com as suas regras (stop, peso na carteira, criterios)</p>
+      ${portfolioFormHtml()}
+      <div class="table-wrap">
+        <table class="portfolio-table cards-on-mobile">
+          <thead>
+            <tr>
+              <th>Ativo</th>
+              <th class="num">Quantidade</th>
+              <th class="num">Preco medio</th>
+              <th class="num">Cotacao</th>
+              <th class="num">Posicao</th>
+              <th class="num">Resultado</th>
+              <th>Analistas</th>
+              <th class="num" title="Ate o preco-alvo medio dos analistas">Potencial</th>
+              <th>Sugestao do app</th>
+              <th class="cell-actions">Registrar</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(portfolioRowHtml).join("") || '<tr><td colspan="10" class="empty">Nenhum ativo cadastrado. Use "+ Adicionar ativo".</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    ${rows.length ? `<div class="below-grid">${renderRadar(rows)}${renderChanges(rows)}</div>` : ""}
+  `;
+
+  if (draft) {
+    const form = document.getElementById("portfolioForm");
+    for (const [k, v] of draft) {
+      const el = form?.elements?.namedItem(k);
+      if (el && "value" in el) el.value = v;
+    }
+  }
+}
+
+// --- Detalhes do ativo (painel lateral) ----------------------------------------
 
 function dimensionCard(title, dim, scope) {
   if (!dim) return "";
@@ -3277,64 +3399,95 @@ function dimensionCard(title, dim, scope) {
     </article>`;
 }
 
-const PROTECTION_STATE_LABEL = { armada: "Armada", acionada: "Acionada", pendente: "Pendente de confirmacao", "nao-validada": "Maxima nao validada" };
+const PROTECTION_STATE_LABEL = { armada: "Ativa", acionada: "Acionada", pendente: "Pendente de confirmacao", "nao-validada": "Pendente de validacao" };
 
 function renderAssetAnalysis(ticker) {
   const rows = getComputedPortfolioRows();
   const item = decisionIndexFor(rows).get(normalizeTicker(ticker));
   if (!item) return "";
   const r = item.result;
+  const row = item.row;
   const list = (arr, empty) => (arr.length ? `<ul>${arr.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>` : `<p class="muted-text">${escapeHtml(empty)}</p>`);
   const protections = r.protections.items.length
     ? `<ul class="prot-list">${r.protections.items.map((p) => `<li><strong>${escapeHtml(p.label)}</strong> · <span class="prot-${p.state}">${PROTECTION_STATE_LABEL[p.state] || p.state}</span>${Number.isFinite(p.limit) ? ` · limite ${fmtCurrency(p.limit)}` : ""}${Number.isFinite(p.distancePct) && p.state === "armada" ? ` · ${fmtPct(Math.abs(p.distancePct))} de distancia` : ""}${p.note ? ` <span class="muted-text">(${escapeHtml(p.note)})</span>` : ""}</li>`).join("")}</ul>`
     : `<p class="muted-text">${item.source === "carteira" ? "Nenhuma protecao configurada (stop, trailing ou alvo de venda)." : "Ativo fora da carteira: sem protecoes."}</p>`;
-  const H = window.DecisionHistory;
   const past = (state.decisionHistory || []).filter((e) => e.ticker === item.ticker).slice(-5).reverse();
+  const trailingPending = r.protections.unverified.includes("trailing");
+  const fact = (label, value, cls = "") => `<div><dt>${escapeHtml(label)}</dt><dd class="${cls}">${value}</dd></div>`;
+  const id = row?.asset?.id;
+
+  const positionHtml = row ? `
+    <section>
+      <h4>Sua posicao</h4>
+      <dl class="facts">
+        ${fact("Quantidade", fmtNumber(toNumber(row.asset.quantity), 0))}
+        ${fact("Preco medio", fmtCurrency(toNumber(row.asset.avgPrice)))}
+        ${fact("Cotacao", `${fmtCurrency(row.currentPrice)} ${quoteTagFor(row.quoteState)}`)}
+        ${fact("Investido", fmtCurrency(row.investedValue))}
+        ${fact("Valor da posicao", fmtCurrency(row.currentValue))}
+        ${fact("Resultado", `${fmtCurrency(row.pnlValue)} (${fmtPct(row.pnlPct)})`, Number.isFinite(row.pnlValue) ? (row.pnlValue >= 0 ? "positive" : "negative") : "")}
+        ${fact("Peso na carteira", Number.isFinite(row.weightPct) ? `${row.weightKind === "upper-bound" ? "ate " : ""}${fmtNumber(row.weightPct, 1)}%` : "-")}
+        ${fact("Comprar mais abaixo de", fmtCurrency(toNumber(row.asset.buyMorePrice, NaN)))}
+        ${fact("Preco tecnico de venda", fmtCurrency(row.technicalSellPrice))}
+      </dl>
+      <div class="actions">
+        <button type="button" class="primary" data-action="buy-more-asset" data-id="${id}">Comprei mais</button>
+        <button type="button" data-action="sell-asset" data-id="${id}">Vendi</button>
+        <button type="button" data-action="edit-asset" data-id="${id}">Editar</button>
+        <button type="button" class="danger-text" data-action="remove-asset" data-id="${id}" title="Apaga a posicao cadastrada (pede confirmacao); nao registra venda">Excluir da carteira</button>
+      </div>
+    </section>` : "";
 
   return `
     <div class="analysis-backdrop" data-close-analysis></div>
-    <aside class="analysis-panel" role="dialog" aria-label="Analise de ${escapeHtml(item.ticker)}">
+    <aside class="analysis-panel" role="dialog" aria-label="Detalhes de ${escapeHtml(item.ticker)}">
       <header class="analysis-head">
         <div>
-          <div class="eyebrow">${SOURCE_LABEL[item.source] || ""} · ${r.context === "watch" ? "avaliacao para entrada" : "avaliacao da sua posicao"}</div>
+          <div class="eyebrow">${SOURCE_LABEL[item.source] || ""}</div>
           <h3>${escapeHtml(item.ticker)} <span class="muted-text">${escapeHtml(item.name || "")}</span></h3>
         </div>
         <button type="button" class="analysis-close" data-close-analysis aria-label="Fechar">&times;</button>
       </header>
-      <div class="analysis-decision">
-        ${decisionBadge(r)}
-        <p class="analysis-headline">${escapeHtml(r.headline)}</p>
-        <p class="muted-text">Horizonte: ${escapeHtml(r.horizon)}</p>
+      <div class="split-view">
+        ${analystSection(item.analyst, toNumber(item.price, NaN))}
+        <section class="app-box">
+          <h4>Sugestao do app</h4>
+          <div>${decisionBadge(r)}</div>
+          <p class="analysis-headline">${escapeHtml(r.headline)}</p>
+          <p class="muted-text">${r.context === "watch" ? "Avaliacao para entrada." : "Considera suas protecoes, o peso na carteira e seus criterios, alem dos analistas."}</p>
+        </section>
       </div>
-      <p class="muted-text">A decisao do motor nao e o consenso dos analistas: o consenso entra na atratividade; protecoes, qualidade dos dados, risco e carteira vem antes.</p>
-      <div class="dim-grid">
-        ${dimensionCard("Atratividade", r.asset.attractiveness, "ativo")}
-        ${dimensionCard("Momento de entrada", r.asset.timing, "ativo")}
-        ${dimensionCard("Risco", r.risk, r.context === "watch" ? "ativo" : "posicao")}
-        ${r.position ? dimensionCard("Adequacao a carteira", r.position.fit, "posicao") : dimensionCard("Adequacao a carteira", { level: "nao-se-aplica", label: "Fora da carteira", reason: "Avaliada quando o ativo entrar na carteira" }, "posicao")}
-      </div>
+      ${trailingPending ? `
+        <div class="pending-box">
+          <strong>Trailing stop pendente de validacao.</strong>
+          <span>A maxima guardada nao foi confirmada pelo historico de precos. Enquanto isso o trailing nao dispara e a compra fica bloqueada para este ativo.</span>
+          <button type="button" data-goto-tab="alerts" data-close-analysis>Revisar maxima</button>
+        </div>` : ""}
+      ${positionHtml}
       <div class="analysis-cols">
         <section><h4>A favor</h4>${list(r.favorable, "Nenhum fator favoravel com os dados disponiveis.")}</section>
         <section><h4>Contra</h4>${list(r.contrary, "Nenhum fator contrario com os dados disponiveis.")}</section>
       </div>
-      <section><h4>Protecoes</h4>${protections}</section>
-      <section><h4>O que pode mudar a decisao</h4>${list(r.conditions, "-")}</section>
-      <section>
-        <h4>Dados <span class="level-pill tone-${LEVEL_TONE[r.data.level] || "unk"}">${escapeHtml(r.data.label)}</span></h4>
+      <section><h4>O que pode mudar a sugestao</h4>${list(r.conditions, "-")}</section>
+      <details class="analysis-tech">
+        <summary>Mais detalhes</summary>
+        <div class="dim-grid">
+          ${dimensionCard("Atratividade", r.asset.attractiveness, "ativo")}
+          ${dimensionCard("Tendencia (complementar)", r.asset.timing, "ativo")}
+          ${dimensionCard("Risco", r.risk, r.context === "watch" ? "ativo" : "posicao")}
+          ${r.position ? dimensionCard("Peso na carteira", r.position.fit, "posicao") : ""}
+        </div>
+        <h4>Protecoes</h4>${protections}
+        <h4>Dados usados <span class="level-pill tone-${LEVEL_TONE[r.data.level] || "unk"}">${escapeHtml(r.data.label)}</span></h4>
         ${list(r.data.used.map((d) => `${d.label}: ${d.detail}`), "Nenhum dado de mercado disponivel.")}
         ${r.data.missing.length ? `<p class="warn-text">Faltam: ${escapeHtml(r.data.missing.join("; "))}</p>` : ""}
-      </section>
-      <details class="analysis-tech">
-        <summary>Detalhes tecnicos</summary>
-        <ul>
-          <li>Regra aplicada: <span class="mono">${escapeHtml(r.ruleId)}</span>${window.Engine?.RULES?.[r.ruleId] ? ` — ${escapeHtml(window.Engine.RULES[r.ruleId].summary)}` : ""}</li>
-          <li>Versao do motor: <span class="mono">${escapeHtml(r.engineVersion)}</span></li>
-          <li>Upside ate o alvo medio: ${fmtPct(r.upsidePct)} · SMA50: ${fmtCurrency(toNumber(r.asset.timing.sma50, NaN))} · RSI: ${Number.isFinite(toNumber(r.asset.timing.rsi, NaN)) ? Math.round(r.asset.timing.rsi) : "-"}</li>
-          ${r.asset.attractiveness.consensus?.available ? `<li>Consenso: ${escapeHtml(r.asset.attractiveness.consensus.label)} · conviccao ${r.asset.attractiveness.consensus.conviction}/100 (concordancia e cobertura dos analistas; nao e probabilidade de lucro)</li>` : ""}
-          ${past.length ? `<li>Historico: ${past.map((e) => `${fmtDate(e.at)} ${escapeHtml(e.decision)} (${escapeHtml(e.ruleId)})`).join(" · ")}</li>` : ""}
+        <ul class="tech-list">
+          <li>Media de 50 pregoes: ${fmtCurrency(toNumber(r.asset.timing.sma50, NaN))} · RSI: ${Number.isFinite(toNumber(r.asset.timing.rsi, NaN)) ? Math.round(r.asset.timing.rsi) : "-"}</li>
+          ${r.asset.attractiveness.consensus?.available ? `<li>Conviccao do consenso: ${r.asset.attractiveness.consensus.conviction}/100 (cobertura e concordancia dos analistas; nao e probabilidade de lucro)</li>` : ""}
+          ${past.length ? `<li>Sugestoes anteriores: ${past.map((e) => `${fmtDate(e.at)} ${escapeHtml((DECISION_META[e.decision] || {}).label || e.decision)}`).join(" · ")}</li>` : ""}
+          <li class="muted-text">Regra ${escapeHtml(r.ruleId)} · versao ${escapeHtml(r.engineVersion)}</li>
         </ul>
       </details>
-      <p class="hub-disclaimer">Apoio a decisao, nao recomendacao de investimento. Nao substitui as ordens de stop da sua corretora.</p>
     </aside>`;
 }
 
@@ -3357,48 +3510,6 @@ function closeAssetAnalysis() {
   if (!host) return;
   host.classList.remove("open");
   host.innerHTML = "";
-}
-
-// --- Orion: interpreta o resultado do motor; nao decide nada -----------------
-
-function renderOrion(rows) {
-  if (!rows.length) {
-    return `<section class="orion"><div class="eyebrow">Orion · leitura da carteira</div><p class="muted-text">Cadastre ativos para eu interpretar as decisoes do motor.</p></section>`;
-  }
-  const E = window.Engine;
-  const items = [...decisionIndexFor(rows).values()].filter((i) => i.source === "carteira");
-  const count = (d) => items.filter((i) => i.result.decision === d).length;
-  const sorted = items.slice().sort((a, b) => (E ? E.relevance(a.result) - E.relevance(b.result) : 0));
-  const lead = sorted.filter((i) => ATTENTION_RULES.has(i.result.ruleId) || i.result.decision === "COMPRAR").slice(0, 3);
-  const partial = items.filter((i) => i.result.data.level !== "completa");
-  const missing = [...new Set(partial.flatMap((i) => i.result.data.missing))].slice(0, 3);
-
-  const sentences = [];
-  sentences.push(`Das ${items.length} posicoes: ${["VENDER", "REDUZIR", "AGUARDAR", "COMPRAR", "MANTER", "DADOS INSUFICIENTES"].filter((d) => count(d)).map((d) => `${count(d)} ${DECISION_META[d].label.toLowerCase()}`).join(", ")}.`);
-  sentences.push(lead.length
-    ? `Prioridade: ${lead.map((i) => `${i.ticker} (${i.result.decision.toLowerCase()})`).join(", ")}.`
-    : "Nenhuma posicao pede acao agora; nao ha compra forcada para preencher a lista.");
-  if (partial.length) sentences.push(`${partial.length} posicao(oes) com dados parciais${missing.length ? ` — faltam: ${missing.join("; ")}` : ""}.`);
-
-  const actions = lead.map((i) => {
-    const id = i.row.asset.id;
-    const btn = i.result.decision === "COMPRAR"
-      ? `<button class="btn primary" data-action="agent-buy-more" data-id="${id}">Registrar compra</button>`
-      : i.result.decision === "VENDER"
-        ? `<button class="btn warn" data-action="agent-sell-part" data-id="${id}">Registrar venda parcial</button><button class="btn danger" data-action="agent-sell-all" data-id="${id}">Registrar venda total</button>`
-        : i.result.decision === "REDUZIR"
-          ? `<button class="btn warn" data-action="agent-sell-part" data-id="${id}">Registrar venda parcial</button>`
-          : "";
-    return `<li><button type="button" class="link-btn" data-analyze="${escapeHtml(i.ticker)}"><strong>${escapeHtml(i.ticker)}</strong></button> ${decisionBadge(i.result)} <span class="muted-text">${escapeHtml(i.result.headline)}</span> ${btn}</li>`;
-  }).join("");
-
-  return `
-    <section class="orion">
-      <div class="eyebrow">Orion · leitura da carteira</div>
-      <p>${sentences.map(escapeHtml).join(" ")}</p>
-      ${actions ? `<ul class="orion-actions">${actions}</ul>` : ""}
-      <p class="muted-text">O Orion so explica o que o motor decidiu (mesma decisao em todas as telas). Os botoes apenas registram operacoes feitas por voce na corretora.</p>
-    </section>`;
 }
 
 // --- Alertas agrupados por ativo ---------------------------------------------
@@ -3435,7 +3546,7 @@ function renderAlertGroups(active, rows) {
           <button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}">${escapeHtml(ticker)}</button>
           ${item ? `${decisionBadge(item.result)} ${quoteTagFor(item.quoteState)}` : ""}
           ${item ? `<span class="alert-group-reason">${escapeHtml(item.result.headline)}</span>` : ""}
-          <button class="danger small" data-action="remove-alert-ticker" data-ticker="${escapeHtml(ticker)}">Remover ativo</button>
+          <button class="small danger-text" data-action="remove-alert-ticker" data-ticker="${escapeHtml(ticker)}" title="Dispensa os alertas deste ativo (a carteira nao muda)">Dispensar</button>
         </header>
         <ul class="alert-lines">${renderAlertLine(main)}</ul>
         ${rest.length ? `<details class="alert-more"><summary>+${rest.length} outro(s) alerta(s)</summary><ul class="alert-lines">${rest.map(renderAlertLine).join("")}</ul></details>` : ""}
@@ -3452,14 +3563,9 @@ function renderTop10Summary(rows) {
   const buys = items.filter((i) => i.result.decision === "COMPRAR");
   const waiting = items.filter((i) => WAIT_WORTH_SHOWING.has(i.result.ruleId));
   return `
-    <section class="orion">
-      <div class="eyebrow">Orion · Top 10</div>
-      <p>${buys.length
-        ? `Compra fundamentada agora: ${buys.map((i) => i.ticker).join(", ")}.`
-        : "Nenhum ativo do Top 10 atende hoje a todos os criterios de compra (atratividade alta e momento favoravel)."}
-        ${waiting.length ? ` Atrativos, aguardando condicao: ${waiting.map((i) => i.ticker).join(", ")}.` : ""}</p>
-      <p class="muted-text">Ranking por consenso dos analistas nao e recomendacao: a coluna Decisao vem do mesmo motor da carteira.</p>
-    </section>`;
+    <p class="toolbar-note">Ranking pelo consenso dos analistas (Yahoo Finance). ${buys.length
+        ? `Sugestao de compra do app: ${buys.map((i) => i.ticker).join(", ")}.`
+        : "Nenhum atende hoje aos seus criterios de compra."}${waiting.length ? ` Atrativos aguardando condicao: ${waiting.map((i) => i.ticker).join(", ")}.` : ""}</p>`;
 }
 
 // Mapa de pesos (concentracao), exibido na central.
@@ -3545,7 +3651,7 @@ function renderSummaryCards(rows) {
       <div class="card-label">Ativos</div>
       <div class="card-value">${stats.assets}</div>
     </article>
-    <article class="kpi" title="Posicoes com protecao, risco de saida ou compra fundamentada (motor de decisao)">
+    <article class="kpi" title="Posicoes com protecao atingida, risco de saida ou sugestao de compra">
       <div class="card-label">Pedem acao</div>
       <div class="card-value ${actionable ? "accent-amber" : ""}">${actionable}</div>
     </article>
@@ -3564,178 +3670,6 @@ function renderSummaryCards(rows) {
 
 
 
-function renderPortfolioPanel(rows) {
-  const panel = document.getElementById("panel-portfolio");
-  if (!panel) return;
-
-  const rowsHtml = rows
-    .map((row) => {
-      const ticker = normalizeTicker(row.asset.ticker);
-      const rowConsensus = window.Consensus && window.Consensus.computeConsensus
-        ? window.Consensus.computeConsensus(row.analyst)
-        : { label: "-", conviction: 0, available: false };
-      // Decisao e motivo saem do motor (mesmos da central, alertas, Top 10 e Orion).
-      const reasonText = row.decision.headline;
-      const tone = (DECISION_META[row.decision.decision] || DECISION_META.MANTER).cls;
-
-      const buyMorePrice = toNumber(row.asset.buyMorePrice, NaN);
-      const currentPriceClass = Number.isFinite(row.currentPrice) && Number.isFinite(buyMorePrice) && row.currentPrice <= buyMorePrice
-        ? "positive"
-        : "";
-      const targetMean = toNumber(row.analyst.targetMean, NaN);
-      const targetMeanClass = Number.isFinite(row.currentPrice) && Number.isFinite(targetMean)
-        ? (targetMean > row.currentPrice ? "positive" : "negative")
-        : "";
-      const technicalSellClass = Number.isFinite(row.currentPrice) && Number.isFinite(row.technicalSellPrice)
-        ? (row.currentPrice >= row.technicalSellPrice ? "warn-text" : "")
-        : "";
-      // Status da cotacao sempre visivel quando nao e ao vivo.
-      const qs = row.quoteState || { status: "unavailable", label: "Indisponivel" };
-      // Tag so quando a cotacao NAO vale para gatilho (o atraso normal da fonte fica no title).
-      const quoteTag = qs.triggerValid
-        ? ""
-        : ` <span class="quote-tag quote-${qs.status}">${escapeHtml(qs.label)}</span>`;
-      const currentPriceDisplay = Number.isFinite(row.currentPrice)
-        ? `${fmtCurrency(row.currentPrice)}${quoteTag}`
-        : `-${quoteTag}`;
-      const quoteTime = row.quote?.quoteTime ? ` (${fmtDate(row.quote.quoteTime)})` : "";
-      const currentPriceTitle = `Cotacao: ${qs.label}${quoteTime}${qs.triggerValid ? "" : qs.analysisValid ? " — vale para analise, nao dispara gatilhos" : " — nao gera sinais"}`;
-
-      return `
-        <tr class="portfolio-row tone-${tone}">
-          <td class="mono"><button type="button" class="link-btn" data-analyze="${escapeHtml(ticker)}" title="Ver analise">${escapeHtml(ticker)}</button></td>
-          <td>${escapeHtml(row.asset.name || row.quote.name || ticker)}</td>
-          <td class="decision-cell">${decisionBadge(row.decision)}</td>
-          <td>${fmtNumber(toNumber(row.asset.quantity), 0)}</td>
-          <td>${fmtCurrency(toNumber(row.asset.avgPrice))}</td>
-          <td class="${currentPriceClass}" title="${currentPriceTitle}">${currentPriceDisplay}</td>
-          <td>${fmtCurrency(row.investedValue)}</td>
-          <td>${fmtCurrency(row.currentValue)}</td>
-          <td class="${row.pnlValue >= 0 ? "positive" : "negative"}">${fmtCurrency(row.pnlValue)}</td>
-          <td class="${row.pnlPct >= 0 ? "positive" : "negative"}">${fmtPct(row.pnlPct)}</td>
-          <td class="${currentPriceClass}">${fmtCurrency(toNumber(row.asset.buyMorePrice, NaN))}</td>
-          <td class="${targetMeanClass}">${fmtCurrency(toNumber(row.analyst.targetMean, NaN))}</td>
-          <td>${fmtCurrency(toNumber(row.analyst.targetMax, NaN))}</td>
-          <td class="consensus-cell">${consensusBadge(rowConsensus)}</td>
-          ${convictionCell(rowConsensus)}
-          <td class="${toNumber(row.upsidePct, 0) >= 0 ? "positive" : "negative"}">${fmtPct(row.upsidePct)}</td>
-          <td class="${technicalSellClass}">${fmtCurrency(row.technicalSellPrice)}</td>
-          <td class="signal-reason-cell" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</td>
-          <td><button type="button" data-analyze="${escapeHtml(ticker)}">Analise</button></td>
-          <td><button class="primary" data-action="buy-more-asset" data-id="${row.asset.id}">Comprei mais</button></td>
-          <td><button data-action="edit-asset" data-id="${row.asset.id}">Editar</button></td>
-          <td><button class="danger" data-action="remove-asset" data-id="${row.asset.id}">Remover</button></td>
-        </tr>
-      `;
-    })
-    .join("");
-
-  const recoveryNotice = state.portfolio.length === 0 && !state.session.user
-    ? `
-    <div class="card recovery-notice">
-      <strong>Sua carteira esta vazia neste navegador.</strong>
-      <p class="muted-text">Se voce ja tinha ativos cadastrados (por exemplo, antes de limpar o cache), entre na sua conta para recuperar da nuvem ou importe um arquivo de backup. Faca isso antes de cadastrar novos ativos.</p>
-      <div class="recovery-actions">
-        <button type="button" class="primary" data-action="recover-login">Entrar na conta</button>
-        <button type="button" data-action="recover-import">Importar backup</button>
-      </div>
-    </div>`
-    : "";
-
-  panel.innerHTML = `
-    ${recoveryNotice}
-    ${rows.length ? renderDecisionHub(rows) : ""}
-    <section class="surface positions">
-    <h2 class="panel-title">Posicoes</h2>
-    <p class="muted-text table-guidance">Consenso dos analistas e conviccao sao contexto de mercado, nao probabilidade de lucro. A Decisao vem do motor unico e considera protecoes, qualidade dos dados, risco, peso na carteira, atratividade e momento. Clique em Analise para ver o porque.</p>
-    ${renderOrion(rows)}
-    <form id="portfolioForm">
-      <input type="hidden" name="id" />
-      <div class="form-grid">
-        <div class="field">
-          <label>Ticker</label>
-          <input name="ticker" required placeholder="PETR4" maxlength="12" />
-        </div>
-        <div class="field">
-          <label>Nome</label>
-          <input name="name" required placeholder="Petrobras" />
-        </div>
-        <div class="field">
-          <label>Quantidade</label>
-          <input name="quantity" type="number" min="1" step="1" required />
-        </div>
-        <div class="field">
-          <label>Preco medio</label>
-          <input name="avgPrice" type="number" min="0" step="0.01" required />
-        </div>
-        <div class="field">
-          <label>Preco para comprar mais</label>
-          <input name="buyMorePrice" type="number" min="0" step="0.01" required />
-        </div>
-        <div class="field">
-          <label>Preco de venda desejado (opcional)</label>
-          <input name="sellTargetPrice" type="number" min="0" step="0.01" />
-        </div>
-        <div class="field">
-          <label>Trailing stop % (opcional)</label>
-          <input name="trailingStop" type="number" min="0" step="0.1" />
-        </div>
-        <div class="field">
-          <label>Stop loss % (opcional)</label>
-          <input name="stopLoss" type="number" min="0" step="0.1" />
-        </div>
-        <div class="field span-4">
-          <label>Observacoes</label>
-          <textarea name="notes" placeholder="Contexto da sua estrategia"></textarea>
-        </div>
-      </div>
-      <div class="actions">
-        <button class="primary" type="submit">Salvar ativo</button>
-        <button type="button" id="btnPortfolioClear">Limpar</button>
-        <button type="button" id="btnUpdateNow">Atualizar agora</button>
-        <button type="button" id="btnRefreshQuotesNow">Recarregar cotacoes</button>
-      </div>
-    </form>
-
-    <div class="table-wrap">
-      <table class="portfolio-table">
-        <thead>
-          <tr>
-            <th>Ticker</th>
-            <th>Empresa</th>
-            <th class="decision-col">Decisao do motor</th>
-            <th>Quantidade</th>
-            <th>Preco medio</th>
-            <th>Preco atual</th>
-            <th>Valor investido</th>
-            <th>Valor atual</th>
-            <th>Lucro/Prejuizo R$</th>
-            <th>Lucro/Prejuizo %</th>
-            <th>Preco comprar mais</th>
-            <th>Preco-alvo analistas</th>
-            <th>Alvo maximo analistas</th>
-            <th class="context-col" title="Contexto de mercado; a decisao do motor considera tambem protecoes, dados, risco e carteira">Consenso analistas (contexto)</th>
-            <th>Convicção</th>
-            <th>Upside ate alvo %</th>
-            <th>Preco tecnico venda</th>
-            <th>Motivo</th>
-            <th>Analise</th>
-            <th>Comprei mais</th>
-            <th>Editar</th>
-            <th>Remover</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rowsHtml || '<tr><td colspan="22" class="empty">Nenhum ativo cadastrado.</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-    </section>
-  `;
-}
-
-
-
 function renderTop10Panel(rows = getComputedPortfolioRows()) {
   const panel = document.getElementById("panel-top10");
   if (!panel) return;
@@ -3743,59 +3677,51 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
 
   const rowsHtml = state.top10
     .map((item) => {
-      const upside = calculateUpside(item.currentPrice, item.targetMean);
       const evaluated = index.get(normalizeTicker(item.ticker));
+      const analyst = evaluated?.analyst || { available: true, analystsCount: item.analystsCount, targetMean: item.targetMean, targetMax: item.targetMax, recommendationRaw: item.recommendation };
+      const upside = calculateUpside(item.currentPrice, item.targetMean);
       return `
         <tr>
-          <td>${item.rank}</td>
-          <td class="mono">${escapeHtml(item.ticker)}</td>
-          <td>${escapeHtml(item.company)}</td>
-          <td class="decision-cell" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionBadge(evaluated.result)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
-          <td>${fmtCurrency(item.currentPrice)}</td>
-          <td>${fmtCurrency(item.targetMean)}</td>
-          <td>${fmtCurrency(toNumber(item.targetMax, NaN))}</td>
-          <td class="${toNumber(upside, 0) >= 0 ? "positive" : "negative"}">${fmtPct(upside)}</td>
-          <td>${recommendationBadge(item.recommendation)}</td>
-          <td>${fmtNumber(item.analystsCount, 0)}</td>
-          <td><button type="button" data-analyze="${escapeHtml(item.ticker)}">Analise</button></td>
-          <td><button data-action="add-top10-watchlist" data-ticker="${item.ticker}">Adicionar</button></td>
-          <td><button class="primary" data-action="add-top10-portfolio" data-ticker="${item.ticker}">Adicionar</button></td>
+          <td class="num" data-label="#">${item.rank}</td>
+          <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(item.ticker)}">${escapeHtml(item.ticker)}</button><span class="asset-name">${escapeHtml(item.company || "")}</span></td>
+          <td class="num" data-label="Cotacao">${fmtCurrency(item.currentPrice)}</td>
+          <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
+          <td class="num" data-label="Preco-alvo medio">${fmtCurrency(item.targetMean)}</td>
+          ${upsideCell(upside, analyst).replace("<td", '<td data-label="Potencial"')}
+          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionBadge(evaluated.result)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
+          <td class="cell-actions">
+            <button type="button" class="small" data-action="add-top10-watchlist" data-ticker="${item.ticker}">+ Watchlist</button>
+            <button type="button" class="small" data-action="add-top10-portfolio" data-ticker="${item.ticker}">+ Carteira</button>
+          </td>
         </tr>
       `;
     })
     .join("");
 
   panel.innerHTML = `
-    <h2 class="panel-title">Top 10 Analistas</h2>
-    ${renderTop10Summary(rows)}
     <div class="toolbar">
-      <div class="toolbar-note">Fonte: consenso de analistas via camada de servico (backend/API).</div>
-      <button id="btnRefreshTop10">Recarregar Top 10</button>
+      ${renderTop10Summary(rows)}
+      <button id="btnRefreshTop10">Recarregar</button>
     </div>
 
     ${state.top10Message ? `<p class="alert-empty">${escapeHtml(state.top10Message)}</p>` : ""}
 
     <div class="table-wrap">
-      <table class="top10-table">
+      <table class="top10-table cards-on-mobile">
         <thead>
           <tr>
-            <th>Ranking</th>
-            <th>Ticker</th>
-            <th>Empresa</th>
-            <th class="decision-col">Decisao</th>
-            <th>Preco atual</th>
-            <th>Preco-alvo medio</th>
-            <th>Alvo maximo</th>
-            <th>Upside %</th>
-            <th>Recomendacao media</th>
-            <th>Numero analistas</th>
-            <th>Analise</th>
-            <th>Adicionar a watchlist</th>
-            <th>Adicionar a carteira</th>
+            <th class="num">#</th>
+            <th>Ativo</th>
+            <th class="num">Cotacao</th>
+            <th>Analistas</th>
+            <th class="num">Preco-alvo medio</th>
+            <th class="num">Potencial</th>
+            <th>Sugestao do app</th>
+            <th class="cell-actions">Adicionar</th>
           </tr>
         </thead>
         <tbody>
-          ${rowsHtml || '<tr><td colspan="13" class="empty">Nenhum dado de top 10 no momento.</td></tr>'}
+          ${rowsHtml || '<tr><td colspan="8" class="empty">Nenhum dado de Top 10 no momento.</td></tr>'}
         </tbody>
       </table>
     </div>
@@ -3902,7 +3828,6 @@ function renderSalesPanel() {
     .join("");
 
   panel.innerHTML = `
-    <h2 class="panel-title">Vendas</h2>
 
     <section class="cards" style="margin-top:0;margin-bottom:10px">
       <article class="card">
@@ -4037,14 +3962,14 @@ function getSignalMeaning(type) {
   }
 
   if (t === "oportunidade analistas") {
-    return "Oportunidade analistas: upside atrativo com cobertura de analistas e recomendacao favoravel.";
+    return "Oportunidade analistas: potencial atrativo, cobertura de analistas e consenso favoravel.";
   }
 
   if (t === "monitorar") {
     return "Monitorar: ticker acompanhado sem gatilho critico no momento.";
   }
 
-  return "Sinal de monitoramento do agente para apoiar sua decisao.";
+  return "Sinal de monitoramento para apoiar sua decisao.";
 }
 
 function alertTypeBadge(type) {
@@ -4067,11 +3992,12 @@ function renderTrailingReviews() {
   const reviews = getTrailingReviews();
   if (!reviews.length) return "";
   const items = reviews.map(({ ticker, meta, stored }) => {
-    const suggested = toNumber(meta.suggestedHigh, NaN);
+    const suggested = toNumber(meta?.suggestedHigh, NaN);
+    const why = meta?.reason || (meta ? "maxima alterada depois da ultima validacao" : "maxima ainda nao conferida com o historico de precos");
     return `
       <li class="review-item">
-        <div><strong class="mono">${escapeHtml(ticker)}</strong> · maxima do trailing ${fmtCurrency(stored)} nao confirmada</div>
-        <div class="muted-text">${escapeHtml(meta.reason || "")}. Enquanto isso, o trailing deste ativo nao dispara.</div>
+        <div><strong class="mono">${escapeHtml(ticker)}</strong> · trailing pendente de validacao: maxima guardada ${fmtCurrency(stored)}</div>
+        <div class="muted-text">${escapeHtml(why)}. Enquanto isso o trailing deste ativo nao dispara e a compra fica bloqueada. Escolha uma opcao:</div>
         <div class="actions">
           ${Number.isFinite(suggested) ? `<button type="button" class="primary" data-trailing-action="use-history" data-ticker="${escapeHtml(ticker)}">Usar maxima do historico (${fmtCurrency(suggested)})</button>` : ""}
           <button type="button" data-trailing-action="keep" data-ticker="${escapeHtml(ticker)}">Manter ${fmtCurrency(stored)}</button>
@@ -4079,7 +4005,7 @@ function renderTrailingReviews() {
         </div>
       </li>`;
   }).join("");
-  return `<section class="surface review-box"><div class="eyebrow">Revisao necessaria</div><ul class="review-list">${items}</ul></section>`;
+  return `<section class="surface review-box"><div class="eyebrow">Trailing stop: validacao pendente (${reviews.length})</div><ul class="review-list">${items}</ul></section>`;
 }
 
 function renderAlertsPanel(rows = []) {
@@ -4090,31 +4016,20 @@ function renderAlertsPanel(rows = []) {
   const sorted = A ? A.sortAlerts(state.alerts) : state.alerts;
   const active = A ? sorted.filter(A.isActiveAlert) : sorted;
   const resolved = A ? sorted.filter((a) => !A.isActiveAlert(a)) : [];
-  const legacyHead = `
-    <tr>
-      <th>Ticker</th>
-      <th>Status</th>
-      <th>Prioridade</th>
-      <th>Tipo</th>
-      <th>Mensagem</th>
-      <th>Preco atual</th>
-      <th>Alvo analistas</th>
-      <th>Alvo maximo</th>
-      <th>Upside %</th>
-      <th>Orientacao</th>
-      <th>Cobertura</th>
-      <th>Preco comprar mais</th>
-      <th>Visto em</th>
-      <th>Acao</th>
-    </tr>`;
-  void legacyHead;
-  // Um bloco por ativo, com a decisao do motor (mesma da carteira e da central).
+  // Um bloco por ativo, com a sugestao do app (mesma da carteira).
   const activeHtml = renderAlertGroups(active, rows);
   const reviewsHtml = renderTrailingReviews();
   const resolvedHtml = resolved.map(renderAlertLine).join("");
 
   panel.innerHTML = `
-    <h2 class="panel-title">Alertas</h2>
+    ${reviewsHtml}
+    <div class="toolbar">
+      <p class="toolbar-note">${active.length} alerta(s) ativo(s). O mesmo gatilho repetido atualiza o alerta existente.</p>
+      <button type="button" class="danger-text" id="btnClearAlerts"${state.alerts.length ? "" : " disabled"}>Limpar alertas</button>
+    </div>
+    <div class="alert-groups">${activeHtml}</div>
+    <details class="surface add-alert">
+      <summary>+ Novo alerta manual</summary>
     <form id="addAlertForm">
       <div class="form-grid">
         <div class="field">
@@ -4122,7 +4037,7 @@ function renderAlertsPanel(rows = []) {
           <input name="name" placeholder="Ex: Petrobras (opcional)" autocomplete="off" />
         </div>
         <div class="field">
-          <label>Ticker <span style="color:var(--accent)">(obrigatorio)</span></label>
+          <label>Ticker (obrigatorio)</label>
           <input name="ticker" required placeholder="Ex: PETR4" maxlength="12" style="text-transform:uppercase" autocomplete="off" />
         </div>
         <div class="field">
@@ -4153,23 +4068,14 @@ function renderAlertsPanel(rows = []) {
         <button type="button" id="btnClearAlertForm">Limpar</button>
       </div>
     </form>
-    ${reviewsHtml}
-    <div class="alert-groups">${activeHtml}</div>
+    </details>
     <details class="alert-history"${resolved.length ? "" : " hidden"}>
-      <summary>Historico de alertas resolvidos (${resolved.length})</summary>
-      <div class="actions" style="margin-top:10px">
-        <button class="danger" id="btnClearAlerts">Limpar historico</button>
-      </div>
+      <summary>Alertas resolvidos (${resolved.length})</summary>
       <ul class="alert-lines">${resolvedHtml}</ul>
     </details>
-    <p class="toolbar-note" style="margin-top:10px">
-      Varios alertas por ativo sao mantidos lado a lado; o mesmo gatilho repetido atualiza o alerta existente.
-      "Precisa atualizar": o gatilho aconteceu, mas a cotacao atual nao e confiavel para confirma-lo.
-      A decisao de cada ativo e a mesma exibida na carteira e na central (motor unico).
-      Cotacoes com atraso de ~15 min: confirme o preco na corretora antes de agir.
-    </p>
-    <div class="legend-box" style="margin-top:10px">
-      <strong style="display:block;margin-bottom:6px">Legenda dos sinais</strong>
+    <details class="legend-box">
+      <summary>O que significa cada alerta</summary>
+      <div class="toolbar-note">Precisa atualizar: o gatilho aconteceu, mas a cotacao atual nao e confiavel para confirma-lo.</div>
       <div class="toolbar-note">RSI extremo: indicador em faixa de sobrecompra, sugerindo movimento esticado.</div>
       <div class="toolbar-note">Perda de tendencia: preco abaixo da media de 50 dias.</div>
       <div class="toolbar-note">Preco-alvo atingido: preco atual chegou no alvo de venda definido.</div>
@@ -4177,8 +4083,8 @@ function renderAlertsPanel(rows = []) {
       <div class="toolbar-note">Stop loss acionado: preco caiu abaixo do limite de protecao.</div>
       <div class="toolbar-note">Queda com volume: queda relevante com volume acima da media dos pregoes anteriores.</div>
       <div class="toolbar-note">Recompra atingida: preco chegou na faixa para comprar mais definida na carteira (nao e, sozinha, recomendacao de compra).</div>
-      <div class="toolbar-note">Oportunidade analistas: emitida so quando o motor decide COMPRAR (atratividade alta, momento favoravel, espaco na carteira e nenhuma protecao pendente).</div>
-    </div>
+      <div class="toolbar-note">Oportunidade analistas: emitida quando o app sugere COMPRAR (analistas atendem aos seus criterios, a carteira comporta e nao ha protecao pendente).</div>
+    </details>
   `;
 }
 
@@ -4192,28 +4098,29 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
       const ticker = normalizeTicker(item.ticker);
       const evaluated = index.get(ticker);
       const quote = state.quoteCache.get(ticker)?.data || {};
-      const analyst = state.analystCache.get(ticker)?.data || {};
+      const analyst = evaluated?.analyst || state.analystCache.get(ticker)?.data || null;
+      const price = toNumber(evaluated?.price ?? quote.price, NaN);
+      const desired = toNumber(item.buyDesiredPrice, NaN);
+      const atDesired = Number.isFinite(price) && Number.isFinite(desired) && price <= desired;
       return `
         <tr>
-          <td class="mono">${escapeHtml(ticker)}</td>
-          <td>${escapeHtml(item.name || quote.name || ticker)}</td>
-          <td class="decision-cell" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionBadge(evaluated.result)} ${quoteTagFor(evaluated.quoteState)}` : "-"}</td>
-          <td>${fmtCurrency(toNumber(quote.price, NaN))}</td>
-          <td>${fmtCurrency(toNumber(item.buyDesiredPrice, NaN))}</td>
-          <td>${fmtCurrency(toNumber(analyst.targetMean, NaN))}</td>
-          <td>${fmtCurrency(toNumber(analyst.targetMax, NaN))}</td>
-          <td>${recommendationBadge(analyst.recommendation || "")}</td>
-          <td>${escapeHtml(item.notes || "-")}</td>
-          <td><button type="button" data-analyze="${escapeHtml(ticker)}">Analise</button></td>
-          <td><button class="danger" data-action="remove-watch" data-id="${item.id}">Remover</button></td>
+          <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}">${escapeHtml(ticker)}</button><span class="asset-name">${escapeHtml(item.name || quote.name || "")}</span></td>
+          <td class="num ${atDesired ? "positive" : ""}" data-label="Cotacao">${fmtCurrency(price)} ${evaluated ? quoteTagFor(evaluated.quoteState) : ""}</td>
+          <td class="num" data-label="Preco desejado" title="${atDesired ? "Cotacao no seu preco desejado ou abaixo" : ""}">${fmtCurrency(desired)}</td>
+          <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
+          ${upsideCell(toNumber(evaluated?.result?.upsidePct, NaN), analyst).replace("<td", '<td data-label="Potencial"')}
+          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? decisionBadge(evaluated.result) : "-"}</td>
+          <td data-label="Observacao">${escapeHtml(item.notes || "-")}</td>
+          <td class="cell-actions"><button type="button" class="small danger-text" data-action="remove-watch" data-id="${item.id}">Remover</button></td>
         </tr>
       `;
     })
     .join("");
 
   panel.innerHTML = `
-    <h2 class="panel-title">Watchlist</h2>
 
+    <details class="surface add-watch"${state.watchFormOpen || !state.watchlist.length ? " open" : ""}>
+      <summary>+ Adicionar a watchlist</summary>
     <form id="watchlistForm">
       <div class="form-grid">
         <div class="field">
@@ -4234,61 +4141,60 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
         </div>
       </div>
       <div class="actions">
-        <button class="primary" type="submit">Adicionar watchlist</button>
+        <button class="primary" type="submit">Adicionar</button>
       </div>
     </form>
+    </details>
 
     <div class="table-wrap">
-      <table class="watch-table">
+      <table class="watch-table cards-on-mobile">
         <thead>
           <tr>
-            <th>Ticker</th>
-            <th>Nome</th>
-            <th class="decision-col">Decisao</th>
-            <th>Preco atual</th>
-            <th>Preco compra desejado</th>
-            <th>Preco-alvo analistas</th>
-            <th>Alvo maximo analistas</th>
-            <th>Recomendacao</th>
+            <th>Ativo</th>
+            <th class="num">Cotacao</th>
+            <th class="num">Preco desejado</th>
+            <th>Analistas</th>
+            <th class="num">Potencial</th>
+            <th>Sugestao do app</th>
             <th>Observacao</th>
-            <th>Analise</th>
-            <th>Remover</th>
+            <th class="cell-actions"></th>
           </tr>
         </thead>
         <tbody>
-          ${rowsHtml || '<tr><td colspan="11" class="empty">Nenhum item na watchlist.</td></tr>'}
+          ${rowsHtml || '<tr><td colspan="8" class="empty">Nenhum item na watchlist.</td></tr>'}
         </tbody>
       </table>
     </div>
   `;
 }
 
-// Criterios de atratividade: padrao recomendado + ajuste avancado com limites seguros.
-function renderEngineSettings() {
-  const E = window.Engine;
-  const p = engineParams();
-  const lim = E?.USER_PARAMS || { minAnalysts: { min: 3, max: 20 }, attractiveUpsidePct: { min: 10, max: 40 } };
-  const def = E?.ENGINE_CONFIG || { minAnalysts: 3, attractiveUpsidePct: 15 };
-  const status = !p ? "" : p.isDefault ? "Em uso: padrao recomendado" : `Em uso: personalizado (${escapeHtml(p.paramsId)})`;
+// Criterios de oportunidade: os mesmos campos do app original, agora usados pelo app
+// para sugerir compra (lib/evaluation.js engineParamsFor). Nunca anulam stop, trailing
+// ou alvo de venda.
+const OPPORTUNITY_DEFAULTS = { opportunityMinUpsidePct: 25, opportunityMinAnalysts: 5, opportunityRequireBuy: true };
+
+function renderOpportunitySettings() {
+  const lim = window.Engine?.USER_PARAMS || { minAnalysts: { min: 1, max: 20 }, attractiveUpsidePct: { min: 5, max: 50 } };
   return `
-    <div class="engine-settings">
-      <strong>Criterios de atratividade do motor</strong>
-      <p class="toolbar-note">Padrao recomendado: pelo menos ${def.minAnalysts} analistas e alvo medio ${def.attractiveUpsidePct}% acima do preco, com consenso de compra. ${status}. Estes criterios nunca anulam stop, trailing ou alvo de venda, e cada decisao registra os parametros usados.</p>
-      <details${p && !p.isDefault ? " open" : ""}>
-        <summary>Configuracoes avancadas</summary>
-        <div class="form-grid">
-          <div class="field">
-            <label>Minimo de analistas (${lim.minAnalysts.min} a ${lim.minAnalysts.max})</label>
-            <input name="engineMinAnalysts" type="number" min="${lim.minAnalysts.min}" max="${lim.minAnalysts.max}" step="1" placeholder="padrao ${def.minAnalysts}" value="${state.settings.engineMinAnalysts ?? ""}" />
-          </div>
-          <div class="field">
-            <label>Upside minimo para atratividade alta, % (${lim.attractiveUpsidePct.min} a ${lim.attractiveUpsidePct.max})</label>
-            <input name="engineAttractiveUpsidePct" type="number" min="${lim.attractiveUpsidePct.min}" max="${lim.attractiveUpsidePct.max}" step="1" placeholder="padrao ${def.attractiveUpsidePct}" value="${state.settings.engineAttractiveUpsidePct ?? ""}" />
-          </div>
-        </div>
-        <button type="button" id="btnEngineDefaults">Restaurar padroes</button>
-      </details>
-    </div>`;
+    <h3>Criterios de oportunidade</h3>
+    <p class="toolbar-note">O app so sugere comprar quando os analistas atendem a estes criterios e a carteira comporta. A media de 50 pregoes aparece como informacao, sem bloquear.</p>
+    <div class="form-grid">
+      <div class="field">
+        <label>Potencial minimo ate o preco-alvo (%)</label>
+        <input name="opportunityMinUpsidePct" type="number" min="${lim.attractiveUpsidePct.min}" max="${lim.attractiveUpsidePct.max}" step="1" value="${toNumber(state.settings.opportunityMinUpsidePct, OPPORTUNITY_DEFAULTS.opportunityMinUpsidePct)}" />
+      </div>
+      <div class="field">
+        <label>Minimo de analistas</label>
+        <input name="opportunityMinAnalysts" type="number" min="${lim.minAnalysts.min}" max="${lim.minAnalysts.max}" step="1" value="${toNumber(state.settings.opportunityMinAnalysts, OPPORTUNITY_DEFAULTS.opportunityMinAnalysts)}" />
+      </div>
+      <div class="field span-2">
+        <label class="check">
+          <input name="opportunityRequireBuy" type="checkbox" ${state.settings.opportunityRequireBuy !== false ? "checked" : ""} />
+          Exigir consenso de compra (desmarcado, consenso "manter" com potencial suficiente tambem conta)
+        </label>
+      </div>
+    </div>
+    <button type="button" id="btnEngineDefaults">Restaurar padroes (25%, 5 analistas, exigir compra)</button>`;
 }
 
 function renderSettingsPanel() {
@@ -4299,12 +4205,6 @@ function renderSettingsPanel() {
   const accountEmail = escapeHtml(state.session.user?.email || "");
 
   panel.innerHTML = `
-    <h2 class="panel-title">Configuracoes</h2>
-    <p class="toolbar-note">
-      A camada de dados esta pronta para backend/API premium. Se endpoints de analistas nao estiverem disponiveis,
-      a aplicacao continua funcionando sem quebrar.
-    </p>
-
     <div class="panel-section">
       <h3>Conta e nuvem</h3>
       <p class="toolbar-note">Use a mesma conta em outra maquina para puxar os mesmos dados salvos no banco em nuvem.</p>
@@ -4342,47 +4242,51 @@ function renderSettingsPanel() {
     </div>
 
     <form id="settingsForm">
-      <div class="form-grid">
-        <div class="field span-2">
-          <label>URL base backend/API</label>
-          <input name="apiBaseUrl" placeholder="Vazio = mesma URL do site publicado" value="${escapeHtml(state.settings.apiBaseUrl)}" />
-        </div>
-        <div class="field">
-          <label>Refresh automatico (ms)</label>
-          <input name="autoRefreshMs" type="number" min="10000" step="1000" value="${toNumber(state.settings.autoRefreshMs, 60000)}" />
-        </div>
-        <div class="field span-2">
-          <label>Endpoint Top 10 analistas</label>
-          <input name="backendTop10Endpoint" value="${escapeHtml(state.settings.backendTop10Endpoint)}" />
-        </div>
-        <div class="field span-2">
-          <label>Endpoint analistas por ticker</label>
-          <input name="backendAnalystEndpoint" value="${escapeHtml(state.settings.backendAnalystEndpoint)}" />
-        </div>
-        <div class="field span-2">
-          <label style="display:flex;align-items:center;gap:8px">
-            <input name="notifySellTarget" type="checkbox" ${state.settings.notifySellTarget ? "checked" : ""} />
-            Notificar quando atingir preco esperado de venda
-          </label>
-        </div>
-        <div class="field span-2">
-          ${renderEngineSettings()}
-        </div>
-        <div class="field">
-          <label>Teto de peso para aportar (% da carteira)</label>
-          <input name="maxWeightToBuy" type="number" min="1" max="100" step="1" value="${toNumber(state.settings.maxWeightToBuy, 25)}" />
-        </div>
-        <div class="field">
-          <label>Peso para sugerir reducao (%)</label>
-          <input name="rebalanceWeight" type="number" min="1" max="100" step="1" value="${toNumber(state.settings.rebalanceWeight, 35)}" />
-        </div>
-        <div class="field span-2">
-          <label style="display:flex;align-items:center;gap:8px">
-            <input name="opportunityRequireBuy" type="checkbox" ${state.settings.opportunityRequireBuy ? "checked" : ""} />
-            Exigir recomendacao favoravel (compra/outperform)
-          </label>
+      <div class="panel-section">
+        ${renderOpportunitySettings()}
+      </div>
+      <div class="panel-section">
+        <h3>Carteira</h3>
+        <div class="form-grid">
+          <div class="field">
+            <label>Teto de peso para comprar mais (% da carteira)</label>
+            <input name="maxWeightToBuy" type="number" min="1" max="100" step="1" value="${toNumber(state.settings.maxWeightToBuy, 25)}" />
+          </div>
+          <div class="field">
+            <label>Peso a partir do qual sugerir reduzir (%)</label>
+            <input name="rebalanceWeight" type="number" min="1" max="100" step="1" value="${toNumber(state.settings.rebalanceWeight, 35)}" />
+          </div>
+          <div class="field span-2">
+            <label class="check">
+              <input name="notifySellTarget" type="checkbox" ${state.settings.notifySellTarget ? "checked" : ""} />
+              Avisar no navegador quando o preco de venda desejado for atingido
+            </label>
+          </div>
         </div>
       </div>
+      <details class="panel-section advanced">
+        <summary>Avancado</summary>
+        <p class="toolbar-note">So altere se souber o que esta fazendo. Vazio = padrao do app publicado.</p>
+        <div class="form-grid">
+          <div class="field span-2">
+            <label>Endereco do servidor (API)</label>
+            <input name="apiBaseUrl" placeholder="Vazio = mesmo endereco do site" value="${escapeHtml(state.settings.apiBaseUrl)}" />
+          </div>
+          <div class="field">
+            <label>Atualizacao automatica (segundos)</label>
+            <input name="autoRefreshSec" type="number" min="10" step="5" value="${Math.round(toNumber(state.settings.autoRefreshMs, 60000) / 1000)}" />
+          </div>
+          <div class="field span-2">
+            <label>Caminho do Top 10</label>
+            <input name="backendTop10Endpoint" value="${escapeHtml(state.settings.backendTop10Endpoint)}" />
+          </div>
+          <div class="field span-2">
+            <label>Caminho dos analistas por ativo</label>
+            <input name="backendAnalystEndpoint" value="${escapeHtml(state.settings.backendAnalystEndpoint)}" />
+          </div>
+        </div>
+        <div class="actions"><button type="button" id="btnForceRefresh" title="Descarta o que esta guardado e busca tudo de novo">Recarregar todos os dados</button></div>
+      </details>
       <div class="actions">
         <button class="primary" type="submit">Salvar configuracoes</button>
       </div>
@@ -4432,6 +4336,128 @@ function renderActiveTab() {
     if (!panel) return;
     panel.classList.toggle("active", tab === state.activeTab);
   });
+}
+
+// Acoes de uma posicao (tabela da carteira e painel de analise usam as mesmas).
+async function handlePortfolioAction(action, id) {
+  if (action === "recover-login" || action === "recover-import") {
+    state.activeTab = "settings";
+    renderActiveTab();
+    if (action === "recover-import") {
+      document.getElementById("inputImportBackup")?.click();
+    } else {
+      const emailInput = document.querySelector('#cloudAuthForm input[name="cloudEmail"]');
+      emailInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+      emailInput?.focus();
+    }
+    return;
+  }
+
+  const asset = state.portfolio.find((a) => a.id === id);
+  if (!asset) return;
+
+  if (action === "sell-asset") {
+    const currentQty = Math.floor(toNumber(asset.quantity, 0));
+    const qty = promptNumber(`Quantas cotas de ${asset.ticker} voce vendeu? (voce tem ${currentQty})`, String(currentQty));
+    if (qty === null) return;
+    const sellQty = Math.floor(qty);
+    if (!Number.isFinite(sellQty) || sellQty <= 0 || sellQty > currentQty) {
+      window.alert(`Quantidade invalida: informe de 1 a ${currentQty}.`);
+      return;
+    }
+    const quotePrice = toNumber(state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price, NaN);
+    const defaultPrice = Number.isFinite(quotePrice) ? String(Number(quotePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0));
+    const salePrice = promptNumber(`Preco unitario da venda de ${asset.ticker}:`, defaultPrice);
+    if (salePrice === null) return;
+    if (!Number.isFinite(salePrice) || salePrice <= 0) {
+      window.alert("Preco de venda invalido.");
+      return;
+    }
+    const total = sellQty === currentQty;
+    if (total && !window.confirm(`Registrar a venda de todas as ${currentQty} cotas de ${asset.ticker}? A posicao sai da carteira e vai para Vendas.`)) return;
+    try {
+      registerSaleFromPortfolio(asset.id, sellQty, salePrice, { note: total ? "Venda total registrada no app" : "Venda parcial registrada no app", source: "agent" });
+    } catch (error) {
+      window.alert(error.message || "Falha ao registrar a venda.");
+      return;
+    }
+    render();
+    await updateAllData();
+    return;
+  }
+
+  if (action === "buy-more-asset") {
+    const basePrice = state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price;
+    const qty = promptNumber(`Quantidade comprada hoje de ${asset.ticker}:`, "1");
+    if (qty === null) return;
+    if (!Number.isFinite(qty) || qty <= 0) {
+      window.alert("Quantidade invalida.");
+      return;
+    }
+
+    const price = promptNumber(
+      "Preco unitario pago hoje:",
+      Number.isFinite(basePrice) ? String(Number(basePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0))
+    );
+    if (price === null) return;
+    if (!Number.isFinite(price) || price <= 0) {
+      window.alert("Preco unitario invalido.");
+      return;
+    }
+
+    const buyQty = Math.floor(qty);
+    if (buyQty <= 0) {
+      window.alert("Use quantidade inteira maior que zero.");
+      return;
+    }
+
+    const currentQty = Math.floor(toNumber(asset.quantity, 0));
+    const currentAvg = toNumber(asset.avgPrice, 0);
+    const nextQty = currentQty + buyQty;
+    const nextAvg = ((currentQty * currentAvg) + (buyQty * price)) / nextQty;
+
+    asset.quantity = nextQty;
+    asset.avgPrice = Number(nextAvg.toFixed(4));
+    asset.updatedAt = new Date().toISOString();
+
+    savePortfolio();
+    render();
+    await updateAllData();
+    return;
+  }
+
+  if (action === "remove-asset") {
+    const qty = fmtNumber(toNumber(asset.quantity, 0), 0);
+    if (!window.confirm(`Excluir ${asset.ticker} da carteira (${qty} cotas)?
+
+Isto apaga a posicao cadastrada, nao registra venda. Para registrar uma venda, use "Registrar venda".`)) return;
+    const removed = state.portfolio.find((a) => a.id === id);
+    state.portfolio = state.portfolio.filter((a) => a.id !== id);
+    if (removed) recordPortfolioDeletion(removed.ticker);
+    savePortfolio();
+    if (state.portfolio.length === 0) {
+      localStorage.setItem(STORAGE_KEYS.portfolioLastGood, "[]");
+    }
+    render();
+    return;
+  }
+
+  if (action === "edit-asset") {
+    const form = document.getElementById("portfolioForm");
+    if (!form) return;
+    form.querySelector('input[name="id"]').value = asset.id;
+    form.querySelector('input[name="ticker"]').value = asset.ticker || "";
+    form.querySelector('input[name="name"]').value = asset.name || "";
+    form.querySelector('input[name="quantity"]').value = toNumber(asset.quantity, 0);
+    form.querySelector('input[name="avgPrice"]').value = toNumber(asset.avgPrice, 0);
+    form.querySelector('input[name="buyMorePrice"]').value = toNumber(asset.buyMorePrice, 0);
+    form.querySelector('input[name="sellTargetPrice"]').value = Number.isFinite(toNumber(asset.sellTargetPrice, NaN)) ? toNumber(asset.sellTargetPrice, NaN) : "";
+    form.querySelector('input[name="trailingStop"]').value = Number.isFinite(toNumber(asset.trailingStop, NaN)) ? toNumber(asset.trailingStop, NaN) : "";
+    form.querySelector('input[name="stopLoss"]').value = Number.isFinite(toNumber(asset.stopLoss, NaN)) ? toNumber(asset.stopLoss, NaN) : "";
+    form.querySelector('textarea[name="notes"]').value = asset.notes || "";
+    openPortfolioForm({ editing: asset.ticker });
+    return;
+  }
 }
 
 function bindEvents() {
@@ -4501,7 +4527,7 @@ function bindEvents() {
       ensureTickerAlert(ticker);
 
       savePortfolio();
-      portfolioForm.reset();
+      closePortfolioForm();
       render();
       await updateAllData();
     };
@@ -4509,11 +4535,7 @@ function bindEvents() {
 
   const btnPortfolioClear = document.getElementById("btnPortfolioClear");
   if (btnPortfolioClear && portfolioForm) {
-    btnPortfolioClear.onclick = () => {
-      portfolioForm.reset();
-      const hidden = portfolioForm.querySelector('input[name="id"]');
-      if (hidden) hidden.value = "";
-    };
+    btnPortfolioClear.onclick = () => closePortfolioForm();
   }
 
   const btnUpdateNow = document.getElementById("btnUpdateNow");
@@ -4528,6 +4550,9 @@ function bindEvents() {
 
   const watchlistForm = document.getElementById("watchlistForm");
   if (watchlistForm) {
+    // Mantem aberto/fechado entre as atualizacoes automaticas.
+    const addWatch = watchlistForm.closest("details");
+    if (addWatch) addWatch.ontoggle = () => { state.watchFormOpen = addWatch.open; };
     attachStockAutocomplete(watchlistForm, {
       nameFieldName: "name",
       tickerFieldName: "ticker"
@@ -4575,20 +4600,18 @@ function bindEvents() {
       const fd = new FormData(settingsForm);
 
       state.settings.apiBaseUrl = sanitizeApiBaseUrl(String(fd.get("apiBaseUrl") || state.settings.apiBaseUrl));
-      state.settings.autoRefreshMs = Math.max(10000, toNumber(fd.get("autoRefreshMs"), 60000));
+      state.settings.autoRefreshMs = Math.max(10000, Math.round(toNumber(fd.get("autoRefreshSec"), 60) * 1000));
       state.settings.backendTop10Endpoint = String(fd.get("backendTop10Endpoint") || "/api/market/top10-analysts").trim();
       state.settings.backendAnalystEndpoint = String(fd.get("backendAnalystEndpoint") || "/api/market/analyst").trim();
       state.settings.cloudAutoSync = fd.get("cloudAutoSync") === "on" ? true : state.settings.cloudAutoSync;
       state.settings.notifySellTarget = fd.get("notifySellTarget") === "on";
       state.settings.opportunityRequireBuy = fd.get("opportunityRequireBuy") === "on";
+      // Criterios de oportunidade (originais), sempre dentro dos limites do formulario.
+      const lim = window.Engine?.USER_PARAMS || { minAnalysts: { min: 1, max: 20 }, attractiveUpsidePct: { min: 5, max: 50 } };
+      const within = (v, l, d) => (Number.isFinite(v) ? Math.min(l.max, Math.max(l.min, Math.round(v))) : d);
+      state.settings.opportunityMinUpsidePct = within(toNumber(fd.get("opportunityMinUpsidePct"), NaN), lim.attractiveUpsidePct, OPPORTUNITY_DEFAULTS.opportunityMinUpsidePct);
+      state.settings.opportunityMinAnalysts = within(toNumber(fd.get("opportunityMinAnalysts"), NaN), lim.minAnalysts, OPPORTUNITY_DEFAULTS.opportunityMinAnalysts);
       if (window.Concentration) {
-        // Vazio = padrao recomendado; fora dos limites e ajustado pelo motor (resolveEngineConfig).
-        const engineValue = (name) => {
-          const raw = String(fd.get(name) ?? "").trim();
-          return raw === "" || !Number.isFinite(Number(raw)) ? null : Number(raw);
-        };
-        state.settings.engineMinAnalysts = engineValue("engineMinAnalysts");
-        state.settings.engineAttractiveUpsidePct = engineValue("engineAttractiveUpsidePct");
         const limits = window.Concentration.resolveLimits({ maxWeightToBuy: fd.get("maxWeightToBuy"), rebalanceWeight: fd.get("rebalanceWeight") });
         state.settings.maxWeightToBuy = limits.maxWeightToBuy;
         state.settings.rebalanceWeight = limits.rebalanceWeight;
@@ -4601,6 +4624,7 @@ function bindEvents() {
       saveSettings();
       resetAutoRefresh();
       updateStatusLine();
+      render();
       window.alert("Configuracoes salvas.");
     };
   }
@@ -4762,200 +4786,14 @@ function bindEvents() {
   const panelPortfolio = document.getElementById("panel-portfolio");
   if (panelPortfolio) {
     panelPortfolio.querySelectorAll("button[data-action]").forEach((button) => {
-      button.onclick = async () => {
-        const action = button.dataset.action;
-
-        if (action === "recover-login" || action === "recover-import") {
-          state.activeTab = "settings";
-          renderActiveTab();
-          if (action === "recover-import") {
-            document.getElementById("inputImportBackup")?.click();
-          } else {
-            const emailInput = document.querySelector('#cloudAuthForm input[name="cloudEmail"]');
-            emailInput?.scrollIntoView({ behavior: "smooth", block: "center" });
-            emailInput?.focus();
-          }
-          return;
-        }
-
-        const id = button.dataset.id;
-        const asset = state.portfolio.find((a) => a.id === id);
-        if (!asset) return;
-
-        if (action === "agent-buy-more") {
-          const basePrice = state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price;
-          const qty = promptNumber(`Quantidade a comprar de ${asset.ticker}:`, "1");
-          if (qty === null) return;
-          if (!Number.isFinite(qty) || qty <= 0) {
-            window.alert("Quantidade invalida.");
-            return;
-          }
-
-          const price = promptNumber("Preco unitario da compra:", Number.isFinite(basePrice) ? String(Number(basePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0)));
-          if (price === null) return;
-          if (!Number.isFinite(price) || price <= 0) {
-            window.alert("Preco unitario invalido.");
-            return;
-          }
-
-          const buyQty = Math.floor(qty);
-          if (buyQty <= 0) {
-            window.alert("Use quantidade inteira maior que zero.");
-            return;
-          }
-
-          const currentQty = Math.floor(toNumber(asset.quantity, 0));
-          const currentAvg = toNumber(asset.avgPrice, 0);
-          const nextQty = currentQty + buyQty;
-          const nextAvg = ((currentQty * currentAvg) + (buyQty * price)) / nextQty;
-
-          asset.quantity = nextQty;
-          asset.avgPrice = Number(nextAvg.toFixed(4));
-          asset.updatedAt = new Date().toISOString();
-
-          savePortfolio();
-          render();
-          await updateAllData();
-          return;
-        }
-
-        if (action === "agent-sell-part") {
-          const currentQty = Math.floor(toNumber(asset.quantity, 0));
-          if (currentQty <= 1) {
-            window.alert("Ativo com apenas 1 unidade. Use 'Zerar posicao'.");
-            return;
-          }
-
-          const suggested = Math.max(1, Math.floor(currentQty / 2));
-          const qty = promptNumber(`Quantidade a vender de ${asset.ticker} (maximo ${currentQty - 1}):`, String(suggested));
-          if (qty === null) return;
-          const sellQty = Math.floor(qty);
-
-          if (!Number.isFinite(sellQty) || sellQty <= 0 || sellQty >= currentQty) {
-            window.alert("Quantidade invalida para venda parcial.");
-            return;
-          }
-
-          const quotePrice = toNumber(state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price, NaN);
-          const defaultPrice = Number.isFinite(quotePrice) ? String(Number(quotePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0));
-          const salePrice = promptNumber(`Preco unitario da venda de ${asset.ticker}:`, defaultPrice);
-          if (salePrice === null) return;
-          if (!Number.isFinite(salePrice) || salePrice <= 0) {
-            window.alert("Preco de venda invalido.");
-            return;
-          }
-
-          try {
-            registerSaleFromPortfolio(asset.id, sellQty, salePrice, {
-              note: "Venda parcial via agente",
-              source: "agent"
-            });
-          } catch (error) {
-            window.alert(error.message || "Falha ao registrar venda parcial.");
-            return;
-          }
-
-          render();
-          await updateAllData();
-          return;
-        }
-
-        if (action === "agent-sell-all") {
-          const confirmed = window.confirm(`Confirmar zeragem total de ${asset.ticker}?`);
-          if (!confirmed) return;
-
-          const quotePrice = toNumber(state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price, NaN);
-          const defaultPrice = Number.isFinite(quotePrice) ? String(Number(quotePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0));
-          const salePrice = promptNumber(`Preco unitario para zerar ${asset.ticker}:`, defaultPrice);
-          if (salePrice === null) return;
-          if (!Number.isFinite(salePrice) || salePrice <= 0) {
-            window.alert("Preco de venda invalido.");
-            return;
-          }
-
-          try {
-            registerSaleFromPortfolio(asset.id, Math.floor(toNumber(asset.quantity, 0)), salePrice, {
-              note: "Zeragem via agente",
-              source: "agent"
-            });
-          } catch (error) {
-            window.alert(error.message || "Falha ao zerar posicao.");
-            return;
-          }
-
-          render();
-          await updateAllData();
-          return;
-        }
-
-        if (action === "buy-more-asset") {
-          const basePrice = state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price;
-          const qty = promptNumber(`Quantidade comprada hoje de ${asset.ticker}:`, "1");
-          if (qty === null) return;
-          if (!Number.isFinite(qty) || qty <= 0) {
-            window.alert("Quantidade invalida.");
-            return;
-          }
-
-          const price = promptNumber(
-            "Preco unitario pago hoje:",
-            Number.isFinite(basePrice) ? String(Number(basePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0))
-          );
-          if (price === null) return;
-          if (!Number.isFinite(price) || price <= 0) {
-            window.alert("Preco unitario invalido.");
-            return;
-          }
-
-          const buyQty = Math.floor(qty);
-          if (buyQty <= 0) {
-            window.alert("Use quantidade inteira maior que zero.");
-            return;
-          }
-
-          const currentQty = Math.floor(toNumber(asset.quantity, 0));
-          const currentAvg = toNumber(asset.avgPrice, 0);
-          const nextQty = currentQty + buyQty;
-          const nextAvg = ((currentQty * currentAvg) + (buyQty * price)) / nextQty;
-
-          asset.quantity = nextQty;
-          asset.avgPrice = Number(nextAvg.toFixed(4));
-          asset.updatedAt = new Date().toISOString();
-
-          savePortfolio();
-          render();
-          await updateAllData();
-          return;
-        }
-
-        if (action === "remove-asset") {
-          const removed = state.portfolio.find((a) => a.id === id);
-          state.portfolio = state.portfolio.filter((a) => a.id !== id);
-          if (removed) recordPortfolioDeletion(removed.ticker);
-          savePortfolio();
-          if (state.portfolio.length === 0) {
-            localStorage.setItem(STORAGE_KEYS.portfolioLastGood, "[]");
-          }
-          render();
-          return;
-        }
-
-        if (action === "edit-asset") {
-          const form = document.getElementById("portfolioForm");
-          if (!form) return;
-          form.querySelector('input[name="id"]').value = asset.id;
-          form.querySelector('input[name="ticker"]').value = asset.ticker || "";
-          form.querySelector('input[name="name"]').value = asset.name || "";
-          form.querySelector('input[name="quantity"]').value = toNumber(asset.quantity, 0);
-          form.querySelector('input[name="avgPrice"]').value = toNumber(asset.avgPrice, 0);
-          form.querySelector('input[name="buyMorePrice"]').value = toNumber(asset.buyMorePrice, 0);
-          form.querySelector('input[name="sellTargetPrice"]').value = Number.isFinite(toNumber(asset.sellTargetPrice, NaN)) ? toNumber(asset.sellTargetPrice, NaN) : "";
-          form.querySelector('input[name="trailingStop"]').value = Number.isFinite(toNumber(asset.trailingStop, NaN)) ? toNumber(asset.trailingStop, NaN) : "";
-          form.querySelector('input[name="stopLoss"]').value = Number.isFinite(toNumber(asset.stopLoss, NaN)) ? toNumber(asset.stopLoss, NaN) : "";
-          form.querySelector('textarea[name="notes"]').value = asset.notes || "";
-          form.scrollIntoView({ behavior: "smooth", block: "start" });
-          return;
-        }
+      button.onclick = () => handlePortfolioAction(button.dataset.action, button.dataset.id);
+    });
+    const btnAddAsset = document.getElementById("btnAddAsset");
+    if (btnAddAsset) btnAddAsset.onclick = () => openPortfolioForm();
+    panelPortfolio.querySelectorAll("[data-radar]").forEach((button) => {
+      button.onclick = () => {
+        state.radarOnlyBuy = button.dataset.radar === "buy";
+        render();
       };
     });
   }
@@ -5026,11 +4864,16 @@ function bindEvents() {
 
     const btnClearAlerts = document.getElementById("btnClearAlerts");
     if (btnClearAlerts) {
-      // Limpa so o historico resolvido: alertas ativos nunca sao apagados por aqui.
+      // Limpa a lista de alertas (ativos e historico), com confirmacao. Nao mexe em
+      // ativos, configuracoes nem na lista de tickers removidos: novos alertas continuam
+      // surgindo normalmente quando uma condicao voltar a acontecer.
       btnClearAlerts.onclick = () => {
-        if (!window.confirm("Apagar o historico de alertas resolvidos? Os alertas ativos continuam.")) return;
-        const A = window.Alerts;
-        state.alerts = A ? state.alerts.filter(A.isActiveAlert) : state.alerts;
+        const total = state.alerts.length;
+        if (!total) return;
+        if (!window.confirm(`Limpar todos os ${total} alerta(s), ativos e resolvidos?
+
+Sua carteira, watchlist e configuracoes nao mudam, e novos alertas continuam aparecendo quando uma condicao acontecer.`)) return;
+        state.alerts = [];
         saveAlerts();
         render();
       };
@@ -5084,6 +4927,8 @@ function bindEvents() {
     panelWatchlist.querySelectorAll("button[data-action='remove-watch']").forEach((button) => {
       button.onclick = () => {
         const id = button.dataset.id;
+        const item = state.watchlist.find((w) => w.id === id);
+        if (item && !window.confirm(`Remover ${normalizeTicker(item.ticker)} da watchlist?`)) return;
         state.watchlist = state.watchlist.filter((item) => item.id !== id);
         saveWatchlist();
         render();
@@ -5177,6 +5022,20 @@ async function boot() {
       return;
     }
     // Analise individual (mesmo resultado do motor em qualquer tela).
+    // Acoes da posicao dentro do painel de detalhes (mesmo tratamento da tabela).
+    const overlayAction = event.target.closest?.("#analysisOverlay [data-action]");
+    if (overlayAction) {
+      closeAssetAnalysis();
+      handlePortfolioAction(overlayAction.dataset.action, overlayAction.dataset.id);
+      return;
+    }
+    const goTab = event.target.closest?.("#analysisOverlay [data-goto-tab]");
+    if (goTab) {
+      closeAssetAnalysis();
+      state.activeTab = goTab.getAttribute("data-goto-tab");
+      renderActiveTab();
+      return;
+    }
     if (event.target.closest?.("[data-close-analysis]")) {
       closeAssetAnalysis();
       return;
@@ -5232,9 +5091,12 @@ async function boot() {
   });
   // Restaurar padroes do motor (delegado: o painel e re-renderizado).
   document.addEventListener("click", (event) => {
+    if (event.target.closest?.("#btnForceRefresh")) {
+      forceRefreshMarketData();
+      return;
+    }
     if (!event.target.closest?.("#btnEngineDefaults")) return;
-    state.settings.engineMinAnalysts = null;
-    state.settings.engineAttractiveUpsidePct = null;
+    Object.assign(state.settings, OPPORTUNITY_DEFAULTS);
     saveSettings();
     render();
   });

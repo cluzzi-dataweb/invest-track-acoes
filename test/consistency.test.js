@@ -69,7 +69,7 @@ test('TELAS: o app nao monta decisao fora do motor', () => {
     assert.doesNotMatch(appSrc, new RegExp(`function ${name}\\(`), name)
   }
   // Todas as telas leem o mesmo indice de decisoes.
-  for (const fn of ['renderDecisionHub', 'renderOrion', 'renderAlertGroups', 'renderTop10Panel', 'renderWatchlistPanel', 'renderAssetAnalysis']) {
+  for (const fn of ['renderAttention', 'radarItems', 'renderAlertGroups', 'renderTop10Panel', 'renderWatchlistPanel', 'renderAssetAnalysis']) {
     const body = appSrc.slice(appSrc.indexOf(`function ${fn}(`), appSrc.indexOf('\n}\n', appSrc.indexOf(`function ${fn}(`)))
     assert.match(body, /decisionIndexFor\(/, fn)
   }
@@ -77,8 +77,9 @@ test('TELAS: o app nao monta decisao fora do motor', () => {
   assert.match(appSrc, /row\.decision\.ruleId === "R14-COMPRA"/)
 })
 
-test('ORION: sem XP, niveis, missoes ou confianca em %', () => {
-  const start = appSrc.indexOf('function renderOrion(')
+test('RADAR: sem XP, niveis, missoes, score ou confianca em %', () => {
+  const start = appSrc.indexOf('function renderRadar(')
+  assert.ok(start > 0, 'radar de oportunidades presente')
   const body = appSrc.slice(start, appSrc.indexOf('\n}\n', start))
   assert.doesNotMatch(body, /\bXP\b|nivel|level up|missao|missoes|confianca|confidence|score/i)
   assert.doesNotMatch(appSrc, /agent-radar-score|mood-excited/)
