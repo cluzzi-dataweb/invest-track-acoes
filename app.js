@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261211-1";
+const APP_VERSION = "20261211-2";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -3392,6 +3392,47 @@ function todayLocalIso() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}/;
+
+// Quantidade de cotas: inteiro positivo, nunca arredondado em silencio. Unica excecao:
+// vender exatamente a posicao inteira (caso uma posicao antiga tenha fracao).
+function parseTradeQuantity(input, exactAllowed) {
+  const n = typeof input === "number" ? input : Number(String(input ?? "").trim());
+  if (!Number.isFinite(n) || n <= 0) return { ok: false, error: "Informe uma quantidade maior que zero." };
+  if (!Number.isInteger(n) && n !== exactAllowed) return { ok: false, error: "Use um numero inteiro de cotas (sem fracao)." };
+  return { ok: true, value: n };
+}
+
+// Data mais recente ja registrada para o ativo (compras guardadas no ativo e vendas).
+// Datas futuras (vendas antigas gravadas em UTC) contam como hoje.
+function lastOperationDate(ticker) {
+  const t = normalizeTicker(ticker);
+  const today = todayLocalIso();
+  let last = "";
+  const consider = (value) => {
+    const s = String(value || "");
+    if (!ISO_DAY.test(s)) return;
+    const day = s.slice(0, 10) > today ? today : s.slice(0, 10);
+    if (day > last) last = day;
+  };
+  for (const s of state.salesHistory) if (normalizeTicker(s.ticker) === t) consider(s.date);
+  const asset = state.portfolio.find((a) => normalizeTicker(a.ticker) === t);
+  for (const p of Array.isArray(asset?.purchases) ? asset.purchases : []) consider(p.date);
+  return last;
+}
+
+// O app usa preco medio corrente: uma operacao com data anterior a outra ja registrada
+// mudaria o preco medio e o resultado de vendas passadas. Por isso so aceita a ordem certa.
+function operationDateError(ticker, date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayLocalIso()) return "Informe uma data valida (hoje ou anterior).";
+  const last = lastOperationDate(ticker);
+  if (last && date < last) {
+    const [y, m, d] = last.split("-");
+    return `Ja existe operacao de ${normalizeTicker(ticker)} registrada em ${d}/${m}/${y}. Uma data anterior mudaria o preco medio e o resultado das vendas ja registradas: use ${d}/${m}/${y} ou uma data posterior, ou corrija a posicao em Editar.`;
+  }
+  return "";
+}
+
 function operationAlreadyApplied(opId) {
   if (!opId) return false;
   if (state.salesHistory.some((s) => s.id === opId)) return true;
@@ -3402,14 +3443,18 @@ function operationAlreadyApplied(opId) {
 function registerPurchaseToPortfolio(assetId, quantityInput, priceInput, options = {}) {
   const asset = state.portfolio.find((item) => item.id === assetId);
   if (!asset) throw new Error("Ativo nao encontrado na carteira.");
-  const quantity = Math.floor(toNumber(quantityInput, 0));
+  const parsedQty = parseTradeQuantity(quantityInput);
+  if (!parsedQty.ok) throw new Error(parsedQty.error);
+  const quantity = parsedQty.value;
   const price = toNumber(priceInput, NaN);
   const fees = Math.max(0, toNumber(options.fees, 0));
-  if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Quantidade invalida: use um numero inteiro maior que zero.");
   if (!Number.isFinite(price) || price <= 0) throw new Error("Preco unitario invalido.");
   if (operationAlreadyApplied(options.id)) throw new Error("Esta operacao ja foi registrada.");
+  const date = String(options.date || todayLocalIso());
+  const dateError = operationDateError(asset.ticker, date);
+  if (dateError) throw new Error(dateError);
 
-  const currentQty = Math.floor(toNumber(asset.quantity, 0));
+  const currentQty = Math.max(0, toNumber(asset.quantity, 0));
   const currentAvg = toNumber(asset.avgPrice, 0);
   const nextQty = currentQty + quantity;
   // Taxas e custos entram no custo de aquisicao (preco medio).
@@ -3421,7 +3466,7 @@ function registerPurchaseToPortfolio(assetId, quantityInput, priceInput, options
   asset.updatedAt = now;
   // Historico das compras no proprio ativo (viaja com a carteira; sem tabela nova).
   asset.purchases = [
-    { id: options.id || uid(), date: String(options.date || todayLocalIso()), quantity, price, fees, note: String(options.note || "").trim(), createdAt: now },
+    { id: options.id || uid(), date, quantity, price, fees, note: String(options.note || "").trim(), createdAt: now },
     ...(Array.isArray(asset.purchases) ? asset.purchases : [])
   ].slice(0, 200);
 
@@ -3433,21 +3478,33 @@ let _trade = null;
 function tradeTotals() {
   const form = document.getElementById("tradeForm");
   if (!form || !_trade) return null;
-  const qty = Math.floor(toNumber(form.elements.quantity.value, 0));
+  const asset = state.portfolio.find((a) => a.id === _trade.assetId);
+  const avg = toNumber(asset?.avgPrice, 0);
+  const held = Math.max(0, toNumber(asset?.quantity, 0));
+  const qtyField = form.elements.quantity;
+  const qtyText = String(qtyField.value || "").trim();
+  // Nada de arredondar: quantidade fracionada ou ilegivel vira erro visivel.
+  let qtyError = "";
+  let qty = 0;
+  if (qtyField.validity?.badInput) qtyError = "Quantidade invalida: use um numero inteiro de cotas.";
+  else if (qtyText) {
+    const parsed = parseTradeQuantity(qtyText, _trade.side === "sell" ? held : undefined);
+    if (parsed.ok) qty = parsed.value; else qtyError = parsed.error;
+  }
+  const date = String(form.elements.date.value || "");
+  const dateError = asset ? operationDateError(asset.ticker, date) : "";
   const price = toNumber(form.elements.price.value, NaN);
   const fees = Math.max(0, toNumber(form.elements.fees.value, 0));
   const gross = qty > 0 && Number.isFinite(price) ? qty * price : NaN;
-  const asset = state.portfolio.find((a) => a.id === _trade.assetId);
-  const avg = toNumber(asset?.avgPrice, 0);
-  const held = Math.floor(toNumber(asset?.quantity, 0));
+  const base = { qty, price, fees, held, avg, qtyError, dateError, date };
   if (_trade.side === "buy") {
     const total = gross + fees;
     const nextAvg = qty > 0 && Number.isFinite(total) ? (held * avg + total) / (held + qty) : NaN;
-    return { qty, price, fees, total, nextAvg, held };
+    return { ...base, total, nextAvg };
   }
   const total = gross - fees;
   const pnl = Number.isFinite(total) ? total - qty * avg : NaN;
-  return { qty, price, fees, total, pnl, held, avg };
+  return { ...base, total, pnl };
 }
 
 function updateTradeSummary() {
@@ -3455,16 +3512,22 @@ function updateTradeSummary() {
   const box = document.getElementById("tradeSummary");
   if (!t || !box) return;
   const over = _trade.side === "sell" && t.qty > t.held;
+  const qtyFmt = (n) => fmtNumber(n, Number.isInteger(n) ? 0 : 2);
   const lines = _trade.side === "buy"
     ? [`<div><span>Valor total</span><strong>${fmtCurrency(t.total)}</strong></div>`,
        `<div><span>Novo preco medio</span><strong>${fmtCurrency(t.nextAvg)}</strong></div>`,
-       `<div><span>Nova quantidade</span><strong>${t.qty > 0 ? fmtNumber(t.held + t.qty, 0) : "-"}</strong></div>`]
+       `<div><span>Nova quantidade</span><strong>${t.qty > 0 ? qtyFmt(t.held + t.qty) : "-"}</strong></div>`]
     : [`<div><span>Valor liquido</span><strong>${fmtCurrency(t.total)}</strong></div>`,
        `<div><span>Resultado realizado</span><strong class="${Number.isFinite(t.pnl) ? (t.pnl >= 0 ? "positive" : "negative") : ""}">${fmtCurrency(t.pnl)}</strong></div>`,
-       `<div><span>Fica com</span><strong>${t.qty > 0 && !over ? fmtNumber(t.held - t.qty, 0) : "-"}</strong></div>`];
-  box.innerHTML = lines.join("") + (over ? `<p class="negative trade-error">Voce tem ${fmtNumber(t.held, 0)} cotas: nao e possivel vender mais que a posicao.</p>` : "");
+       `<div><span>Fica com</span><strong>${t.qty > 0 && !over ? qtyFmt(t.held - t.qty) : "-"}</strong></div>`];
+  const errors = [
+    t.qtyError,
+    over ? `Voce tem ${qtyFmt(t.held)} cotas: nao e possivel vender mais que a posicao.` : "",
+    t.dateError
+  ].filter(Boolean);
+  box.innerHTML = lines.join("") + errors.map((e) => `<p class="negative trade-error">${escapeHtml(e)}</p>`).join("");
   const submit = document.getElementById("tradeSubmit");
-  if (submit) submit.disabled = over || !(t.qty > 0) || !(t.price > 0) || _trade.busy;
+  if (submit) submit.disabled = errors.length > 0 || !(t.qty > 0) || !(t.price > 0) || _trade.busy;
 }
 
 function openTradeDialog(side, assetId) {
@@ -3472,7 +3535,9 @@ function openTradeDialog(side, assetId) {
   if (!asset) return;
   const ticker = normalizeTicker(asset.ticker);
   const quote = toNumber(state.quoteCache.get(ticker)?.data?.price, NaN);
-  const held = Math.floor(toNumber(asset.quantity, 0));
+  const held = Math.max(0, toNumber(asset.quantity, 0));
+  const heldText = fmtNumber(held, Number.isInteger(held) ? 0 : 2);
+  const minDate = lastOperationDate(ticker);
   _trade = { side, assetId, opId: uid(), busy: false };
   let host = document.getElementById("tradeOverlay");
   if (!host) {
@@ -3488,7 +3553,7 @@ function openTradeDialog(side, assetId) {
         <div>
           <div class="eyebrow">${buy ? "Registrar compra" : "Registrar venda"} · operacao feita por voce na corretora</div>
           <h3 id="tradeTitle">${escapeHtml(ticker)} <span class="muted-text">${escapeHtml(asset.name || "")}</span></h3>
-          <p class="muted-text">Posicao atual: ${fmtNumber(held, 0)} cotas · preco medio ${fmtCurrency(toNumber(asset.avgPrice, NaN))}${Number.isFinite(quote) ? ` · cotacao ${fmtCurrency(quote)}` : ""}</p>
+          <p class="muted-text">Posicao atual: ${heldText} cotas · preco medio ${fmtCurrency(toNumber(asset.avgPrice, NaN))}${Number.isFinite(quote) ? ` · cotacao ${fmtCurrency(quote)}` : ""}</p>
         </div>
         <button type="button" class="analysis-close" data-close-trade aria-label="Fechar">&times;</button>
       </header>
@@ -3498,7 +3563,7 @@ function openTradeDialog(side, assetId) {
             <label>Quantidade</label>
             <div class="qty-row">
               <input name="quantity" type="number" min="1" step="1" ${buy ? "" : `max="${held}"`} required inputmode="numeric" />
-              ${buy ? "" : `<button type="button" id="tradeSellAll" title="Preenche com toda a posicao">Vender tudo (${fmtNumber(held, 0)})</button>`}
+              ${buy ? "" : `<button type="button" id="tradeSellAll" title="Preenche com toda a posicao">Vender tudo (${heldText})</button>`}
             </div>
           </div>
           <div class="field">
@@ -3507,7 +3572,7 @@ function openTradeDialog(side, assetId) {
           </div>
           <div class="field">
             <label>Data da operacao</label>
-            <input name="date" type="date" required max="${todayLocalIso()}" value="${todayLocalIso()}" />
+            <input name="date" type="date" required ${minDate ? `min="${minDate}"` : ""} max="${todayLocalIso()}" value="${todayLocalIso()}" />
           </div>
           <div class="field">
             <label>Taxas e custos (opcional)</label>
@@ -3553,9 +3618,10 @@ async function submitTrade() {
   if (!form || !t) return;
   const date = String(form.elements.date.value || "");
   const note = String(form.elements.note.value || "").trim();
+  if (t.qtyError) return window.alert(t.qtyError);
   if (!(t.qty > 0)) return window.alert("Informe uma quantidade inteira maior que zero.");
   if (!(t.price > 0)) return window.alert("Informe o preco unitario da operacao.");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayLocalIso()) return window.alert("Informe uma data valida (hoje ou anterior).");
+  if (t.dateError) return window.alert(t.dateError);
   if (_trade.side === "sell" && t.qty > t.held) return window.alert(`Voce tem ${t.held} cotas: nao e possivel vender mais que a posicao.`);
   const asset = state.portfolio.find((a) => a.id === _trade.assetId);
   if (!asset) return window.alert("Ativo nao encontrado na carteira.");
@@ -3928,7 +3994,6 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
 }
 
 function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInput, options = {}) {
-  const quantity = Math.floor(toNumber(quantityInput, 0));
   const salePrice = toNumber(salePriceInput, NaN);
   const tickerOrId = String(assetIdOrTicker || "").trim();
 
@@ -3939,11 +4004,10 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
     throw new Error("Ativo nao encontrado na carteira para registrar venda.");
   }
 
-  if (!Number.isFinite(quantity) || quantity <= 0) {
-    throw new Error("Quantidade de venda invalida.");
-  }
-
-  const currentQty = Math.floor(toNumber(asset.quantity, 0));
+  const currentQty = Math.max(0, toNumber(asset.quantity, 0));
+  const parsedQty = parseTradeQuantity(quantityInput, currentQty);
+  if (!parsedQty.ok) throw new Error(parsedQty.error);
+  const quantity = parsedQty.value;
   if (quantity > currentQty) {
     throw new Error("Quantidade de venda maior que a posicao disponivel.");
   }
@@ -3964,7 +4028,12 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
   const costBasis = quantity * avgCost;
   const pnlValue = proceeds - costBasis;
   const pnlPct = costBasis > 0 ? (pnlValue / costBasis) * 100 : 0;
-  const date = String(options.date || new Date().toISOString().slice(0, 10));
+  const date = String(options.date || todayLocalIso());
+  const dateError = operationDateError(asset.ticker, date);
+  if (dateError) throw new Error(dateError);
+  const nextQty = currentQty - quantity;
+  // Venda total: o ativo sai da carteira, mas o historico das compras segue com a venda.
+  const closedPurchases = nextQty <= 0 && Array.isArray(asset.purchases) && asset.purchases.length ? asset.purchases : null;
 
   state.salesHistory.unshift({
     id: options.id || uid(),
@@ -3981,6 +4050,7 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
     date,
     note: String(options.note || "").trim(),
     source: options.source || "manual",
+    ...(closedPurchases ? { purchases: closedPurchases } : {}),
     createdAt: new Date().toISOString()
   });
 
@@ -3988,7 +4058,6 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
     state.salesHistory = state.salesHistory.slice(0, 500);
   }
 
-  const nextQty = currentQty - quantity;
   if (nextQty <= 0) {
     state.portfolio = state.portfolio.filter((item) => item.id !== asset.id);
     recordPortfolioDeletion(asset.ticker);
@@ -4066,7 +4135,7 @@ function renderSalesPanel() {
         </div>
         <div class="field">
           <label>Data da venda</label>
-          <input name="date" type="date" value="${new Date().toISOString().slice(0, 10)}" required />
+          <input name="date" type="date" value="${todayLocalIso()}" max="${todayLocalIso()}" required />
         </div>
         <div class="field">
           <label>Quantidade vendida</label>
