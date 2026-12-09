@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261210-1";
+const APP_VERSION = "20261211-1";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -3256,7 +3256,7 @@ function portfolioRowHtml(row) {
   const name = row.asset.name || row.quote?.name || "";
   return `
     <tr class="portfolio-row tone-${tone}">
-      <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}</td>
+      <td class="cell-asset" data-label="Ativo"><div class="asset-line"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button><span class="trade-btns"><button type="button" class="trade-btn" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar uma compra que voce fez" aria-label="Registrar compra de ${escapeHtml(ticker)}">+</button><button type="button" class="trade-btn" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar uma venda que voce fez" aria-label="Registrar venda de ${escapeHtml(ticker)}">&minus;</button></span></div>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}</td>
       <td class="num" data-label="Quantidade">${fmtNumber(toNumber(row.asset.quantity), 0)}</td>
       <td class="num" data-label="Preco medio">${fmtCurrency(toNumber(row.asset.avgPrice))}</td>
       <td class="num ${inBuyZone ? "positive" : ""}" data-label="Cotacao" title="${escapeHtml(priceTitle)}${inBuyZone ? ` · na sua faixa para comprar mais (${fmtCurrency(buyMore)})` : ""}">${Number.isFinite(row.currentPrice) ? fmtCurrency(row.currentPrice) : "-"}${quoteTag}</td>
@@ -3265,10 +3265,6 @@ function portfolioRowHtml(row) {
       <td class="cell-rec" data-label="Analistas">${consensusBadge(row.analyst)}</td>
       ${upsideCell(row.upsidePct, row.analyst).replace("<td", '<td data-label="Potencial"')}
       <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(row.decision.headline)}">${decisionBadge(row.decision)}${trailingPendingTag(row.decision)}</td>
-      <td class="cell-actions">
-        <button type="button" class="small" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar compra adicional">Comprei</button>
-        <button type="button" class="small" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar venda (parcial ou total)">Vendi</button>
-      </td>
     </tr>`;
 }
 
@@ -3365,11 +3361,10 @@ function renderPortfolioPanel(rows) {
               <th>Analistas</th>
               <th class="num" title="Ate o preco-alvo medio dos analistas">Potencial</th>
               <th>Sugestao do app</th>
-              <th class="cell-actions">Registrar</th>
             </tr>
           </thead>
           <tbody>
-            ${rows.map(portfolioRowHtml).join("") || '<tr><td colspan="10" class="empty">Nenhum ativo cadastrado. Use "+ Adicionar ativo".</td></tr>'}
+            ${rows.map(portfolioRowHtml).join("") || '<tr><td colspan="9" class="empty">Nenhum ativo cadastrado. Use "+ Adicionar ativo".</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -3384,6 +3379,210 @@ function renderPortfolioPanel(rows) {
       if (el && "value" in el) el.value = v;
     }
   }
+}
+
+// --- Registrar operacao (compra/venda feita por voce na corretora) ------------
+// Janela sobre a tela, com o ativo ja selecionado. Usa as funcoes existentes:
+// registerPurchaseToPortfolio (antes "Comprei mais") e registerSaleFromPortfolio.
+// Cada janela aberta tem um id de operacao: o mesmo id nunca e aplicado duas vezes
+// (clique duplo, Enter repetido, reenvio), e o registro guarda esse id.
+
+function todayLocalIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function operationAlreadyApplied(opId) {
+  if (!opId) return false;
+  if (state.salesHistory.some((s) => s.id === opId)) return true;
+  return state.portfolio.some((a) => Array.isArray(a.purchases) && a.purchases.some((p) => p.id === opId));
+}
+
+// Compra adicional: quantidade, preco medio (com taxas no custo) e valor investido.
+function registerPurchaseToPortfolio(assetId, quantityInput, priceInput, options = {}) {
+  const asset = state.portfolio.find((item) => item.id === assetId);
+  if (!asset) throw new Error("Ativo nao encontrado na carteira.");
+  const quantity = Math.floor(toNumber(quantityInput, 0));
+  const price = toNumber(priceInput, NaN);
+  const fees = Math.max(0, toNumber(options.fees, 0));
+  if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Quantidade invalida: use um numero inteiro maior que zero.");
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Preco unitario invalido.");
+  if (operationAlreadyApplied(options.id)) throw new Error("Esta operacao ja foi registrada.");
+
+  const currentQty = Math.floor(toNumber(asset.quantity, 0));
+  const currentAvg = toNumber(asset.avgPrice, 0);
+  const nextQty = currentQty + quantity;
+  // Taxas e custos entram no custo de aquisicao (preco medio).
+  const nextAvg = ((currentQty * currentAvg) + (quantity * price) + fees) / nextQty;
+  const now = new Date().toISOString();
+
+  asset.quantity = nextQty;
+  asset.avgPrice = Number(nextAvg.toFixed(4));
+  asset.updatedAt = now;
+  // Historico das compras no proprio ativo (viaja com a carteira; sem tabela nova).
+  asset.purchases = [
+    { id: options.id || uid(), date: String(options.date || todayLocalIso()), quantity, price, fees, note: String(options.note || "").trim(), createdAt: now },
+    ...(Array.isArray(asset.purchases) ? asset.purchases : [])
+  ].slice(0, 200);
+
+  savePortfolio();
+}
+
+let _trade = null;
+
+function tradeTotals() {
+  const form = document.getElementById("tradeForm");
+  if (!form || !_trade) return null;
+  const qty = Math.floor(toNumber(form.elements.quantity.value, 0));
+  const price = toNumber(form.elements.price.value, NaN);
+  const fees = Math.max(0, toNumber(form.elements.fees.value, 0));
+  const gross = qty > 0 && Number.isFinite(price) ? qty * price : NaN;
+  const asset = state.portfolio.find((a) => a.id === _trade.assetId);
+  const avg = toNumber(asset?.avgPrice, 0);
+  const held = Math.floor(toNumber(asset?.quantity, 0));
+  if (_trade.side === "buy") {
+    const total = gross + fees;
+    const nextAvg = qty > 0 && Number.isFinite(total) ? (held * avg + total) / (held + qty) : NaN;
+    return { qty, price, fees, total, nextAvg, held };
+  }
+  const total = gross - fees;
+  const pnl = Number.isFinite(total) ? total - qty * avg : NaN;
+  return { qty, price, fees, total, pnl, held, avg };
+}
+
+function updateTradeSummary() {
+  const t = tradeTotals();
+  const box = document.getElementById("tradeSummary");
+  if (!t || !box) return;
+  const over = _trade.side === "sell" && t.qty > t.held;
+  const lines = _trade.side === "buy"
+    ? [`<div><span>Valor total</span><strong>${fmtCurrency(t.total)}</strong></div>`,
+       `<div><span>Novo preco medio</span><strong>${fmtCurrency(t.nextAvg)}</strong></div>`,
+       `<div><span>Nova quantidade</span><strong>${t.qty > 0 ? fmtNumber(t.held + t.qty, 0) : "-"}</strong></div>`]
+    : [`<div><span>Valor liquido</span><strong>${fmtCurrency(t.total)}</strong></div>`,
+       `<div><span>Resultado realizado</span><strong class="${Number.isFinite(t.pnl) ? (t.pnl >= 0 ? "positive" : "negative") : ""}">${fmtCurrency(t.pnl)}</strong></div>`,
+       `<div><span>Fica com</span><strong>${t.qty > 0 && !over ? fmtNumber(t.held - t.qty, 0) : "-"}</strong></div>`];
+  box.innerHTML = lines.join("") + (over ? `<p class="negative trade-error">Voce tem ${fmtNumber(t.held, 0)} cotas: nao e possivel vender mais que a posicao.</p>` : "");
+  const submit = document.getElementById("tradeSubmit");
+  if (submit) submit.disabled = over || !(t.qty > 0) || !(t.price > 0) || _trade.busy;
+}
+
+function openTradeDialog(side, assetId) {
+  const asset = state.portfolio.find((a) => a.id === assetId);
+  if (!asset) return;
+  const ticker = normalizeTicker(asset.ticker);
+  const quote = toNumber(state.quoteCache.get(ticker)?.data?.price, NaN);
+  const held = Math.floor(toNumber(asset.quantity, 0));
+  _trade = { side, assetId, opId: uid(), busy: false };
+  let host = document.getElementById("tradeOverlay");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "tradeOverlay";
+    document.body.appendChild(host);
+  }
+  const buy = side === "buy";
+  host.innerHTML = `
+    <div class="trade-backdrop" data-close-trade></div>
+    <div class="trade-dialog" role="dialog" aria-modal="true" aria-labelledby="tradeTitle">
+      <header class="trade-head">
+        <div>
+          <div class="eyebrow">${buy ? "Registrar compra" : "Registrar venda"} · operacao feita por voce na corretora</div>
+          <h3 id="tradeTitle">${escapeHtml(ticker)} <span class="muted-text">${escapeHtml(asset.name || "")}</span></h3>
+          <p class="muted-text">Posicao atual: ${fmtNumber(held, 0)} cotas · preco medio ${fmtCurrency(toNumber(asset.avgPrice, NaN))}${Number.isFinite(quote) ? ` · cotacao ${fmtCurrency(quote)}` : ""}</p>
+        </div>
+        <button type="button" class="analysis-close" data-close-trade aria-label="Fechar">&times;</button>
+      </header>
+      <form id="tradeForm" novalidate>
+        <div class="form-grid trade-grid">
+          <div class="field">
+            <label>Quantidade</label>
+            <div class="qty-row">
+              <input name="quantity" type="number" min="1" step="1" ${buy ? "" : `max="${held}"`} required inputmode="numeric" />
+              ${buy ? "" : `<button type="button" id="tradeSellAll" title="Preenche com toda a posicao">Vender tudo (${fmtNumber(held, 0)})</button>`}
+            </div>
+          </div>
+          <div class="field">
+            <label>Preco unitario (R$)</label>
+            <input name="price" type="number" min="0.01" step="0.01" required inputmode="decimal" value="${Number.isFinite(quote) ? quote.toFixed(2) : ""}" />
+          </div>
+          <div class="field">
+            <label>Data da operacao</label>
+            <input name="date" type="date" required max="${todayLocalIso()}" value="${todayLocalIso()}" />
+          </div>
+          <div class="field">
+            <label>Taxas e custos (opcional)</label>
+            <input name="fees" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0,00" />
+          </div>
+          <div class="field span-2">
+            <label>Observacoes (opcional)</label>
+            <input name="note" maxlength="200" placeholder="${buy ? "Ex: aporte mensal" : "Ex: realizacao parcial"}" />
+          </div>
+        </div>
+        <div class="trade-summary" id="tradeSummary"></div>
+        <div class="actions">
+          <button type="submit" class="${buy ? "trade-confirm-buy" : "trade-confirm-sell"}" id="tradeSubmit" disabled>${buy ? "Confirmar compra" : "Confirmar venda"}</button>
+          <button type="button" data-close-trade>Cancelar</button>
+        </div>
+      </form>
+    </div>`;
+  host.classList.add("open");
+  const form = document.getElementById("tradeForm");
+  form.oninput = updateTradeSummary;
+  const sellAll = document.getElementById("tradeSellAll");
+  if (sellAll) sellAll.onclick = () => { form.elements.quantity.value = String(held); updateTradeSummary(); form.elements.price.focus(); };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    submitTrade();
+  };
+  updateTradeSummary();
+  form.elements.quantity.focus();
+}
+
+function closeTradeDialog() {
+  const host = document.getElementById("tradeOverlay");
+  _trade = null;
+  if (!host) return;
+  host.classList.remove("open");
+  host.innerHTML = "";
+}
+
+async function submitTrade() {
+  if (!_trade || _trade.busy) return;
+  const form = document.getElementById("tradeForm");
+  const t = tradeTotals();
+  if (!form || !t) return;
+  const date = String(form.elements.date.value || "");
+  const note = String(form.elements.note.value || "").trim();
+  if (!(t.qty > 0)) return window.alert("Informe uma quantidade inteira maior que zero.");
+  if (!(t.price > 0)) return window.alert("Informe o preco unitario da operacao.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayLocalIso()) return window.alert("Informe uma data valida (hoje ou anterior).");
+  if (_trade.side === "sell" && t.qty > t.held) return window.alert(`Voce tem ${t.held} cotas: nao e possivel vender mais que a posicao.`);
+  const asset = state.portfolio.find((a) => a.id === _trade.assetId);
+  if (!asset) return window.alert("Ativo nao encontrado na carteira.");
+  const total = _trade.side === "sell" && t.qty === t.held;
+  if (total && !window.confirm(`Vender todas as ${t.held} cotas de ${normalizeTicker(asset.ticker)}? A posicao sai da carteira e a venda fica em Vendas.`)) return;
+
+  _trade.busy = true;
+  const submit = document.getElementById("tradeSubmit");
+  if (submit) submit.disabled = true;
+  try {
+    if (_trade.side === "buy") {
+      registerPurchaseToPortfolio(asset.id, t.qty, t.price, { id: _trade.opId, date, fees: t.fees, note });
+    } else {
+      registerSaleFromPortfolio(asset.id, t.qty, t.price, {
+        id: _trade.opId, date, fees: t.fees, source: "manual",
+        note: note || (total ? "Venda total" : "Venda parcial")
+      });
+    }
+  } catch (error) {
+    _trade.busy = false;
+    updateTradeSummary();
+    window.alert(error.message || "Nao foi possivel registrar a operacao.");
+    return;
+  }
+  closeTradeDialog();
+  render();
+  await updateAllData();
 }
 
 // --- Detalhes do ativo (painel lateral) ----------------------------------------
@@ -3431,8 +3630,8 @@ function renderAssetAnalysis(ticker) {
         ${fact("Preco tecnico de venda", fmtCurrency(row.technicalSellPrice))}
       </dl>
       <div class="actions">
-        <button type="button" class="primary" data-action="buy-more-asset" data-id="${id}">Comprei mais</button>
-        <button type="button" data-action="sell-asset" data-id="${id}">Vendi</button>
+        <button type="button" data-action="buy-more-asset" data-id="${id}">+ Registrar compra</button>
+        <button type="button" data-action="sell-asset" data-id="${id}">&minus; Registrar venda</button>
         <button type="button" data-action="edit-asset" data-id="${id}">Editar</button>
         <button type="button" class="danger-text" data-action="remove-asset" data-id="${id}" title="Apaga a posicao cadastrada (pede confirmacao); nao registra venda">Excluir da carteira</button>
       </div>
@@ -3753,15 +3952,22 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
     throw new Error("Preco de venda invalido.");
   }
 
+  // Mesmo id de operacao nunca e registrado duas vezes (protecao contra duplicidade).
+  if (options.id && state.salesHistory.some((s) => s.id === options.id)) {
+    throw new Error("Esta venda ja foi registrada.");
+  }
+
+  const fees = Math.max(0, toNumber(options.fees, 0));
   const avgCost = toNumber(asset.avgPrice, 0);
-  const proceeds = quantity * salePrice;
+  // Taxas e custos reduzem o valor recebido: resultado realizado liquido.
+  const proceeds = quantity * salePrice - fees;
   const costBasis = quantity * avgCost;
   const pnlValue = proceeds - costBasis;
   const pnlPct = costBasis > 0 ? (pnlValue / costBasis) * 100 : 0;
   const date = String(options.date || new Date().toISOString().slice(0, 10));
 
   state.salesHistory.unshift({
-    id: uid(),
+    id: options.id || uid(),
     ticker: normalizeTicker(asset.ticker),
     assetName: asset.name || normalizeTicker(asset.ticker),
     quantity,
@@ -3771,6 +3977,7 @@ function registerSaleFromPortfolio(assetIdOrTicker, quantityInput, salePriceInpu
     costBasis,
     pnlValue,
     pnlPct,
+    fees,
     date,
     note: String(options.note || "").trim(),
     source: options.source || "manual",
@@ -4357,75 +4564,13 @@ async function handlePortfolioAction(action, id) {
   if (!asset) return;
 
   if (action === "sell-asset") {
-    const currentQty = Math.floor(toNumber(asset.quantity, 0));
-    const qty = promptNumber(`Quantas cotas de ${asset.ticker} voce vendeu? (voce tem ${currentQty})`, String(currentQty));
-    if (qty === null) return;
-    const sellQty = Math.floor(qty);
-    if (!Number.isFinite(sellQty) || sellQty <= 0 || sellQty > currentQty) {
-      window.alert(`Quantidade invalida: informe de 1 a ${currentQty}.`);
-      return;
-    }
-    const quotePrice = toNumber(state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price, NaN);
-    const defaultPrice = Number.isFinite(quotePrice) ? String(Number(quotePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0));
-    const salePrice = promptNumber(`Preco unitario da venda de ${asset.ticker}:`, defaultPrice);
-    if (salePrice === null) return;
-    if (!Number.isFinite(salePrice) || salePrice <= 0) {
-      window.alert("Preco de venda invalido.");
-      return;
-    }
-    const total = sellQty === currentQty;
-    if (total && !window.confirm(`Registrar a venda de todas as ${currentQty} cotas de ${asset.ticker}? A posicao sai da carteira e vai para Vendas.`)) return;
-    try {
-      registerSaleFromPortfolio(asset.id, sellQty, salePrice, { note: total ? "Venda total registrada no app" : "Venda parcial registrada no app", source: "agent" });
-    } catch (error) {
-      window.alert(error.message || "Falha ao registrar a venda.");
-      return;
-    }
-    render();
-    await updateAllData();
+    openTradeDialog("sell", asset.id);
     return;
   }
-
   if (action === "buy-more-asset") {
-    const basePrice = state.quoteCache.get(normalizeTicker(asset.ticker))?.data?.price;
-    const qty = promptNumber(`Quantidade comprada hoje de ${asset.ticker}:`, "1");
-    if (qty === null) return;
-    if (!Number.isFinite(qty) || qty <= 0) {
-      window.alert("Quantidade invalida.");
-      return;
-    }
-
-    const price = promptNumber(
-      "Preco unitario pago hoje:",
-      Number.isFinite(basePrice) ? String(Number(basePrice).toFixed(2)) : String(toNumber(asset.avgPrice, 0))
-    );
-    if (price === null) return;
-    if (!Number.isFinite(price) || price <= 0) {
-      window.alert("Preco unitario invalido.");
-      return;
-    }
-
-    const buyQty = Math.floor(qty);
-    if (buyQty <= 0) {
-      window.alert("Use quantidade inteira maior que zero.");
-      return;
-    }
-
-    const currentQty = Math.floor(toNumber(asset.quantity, 0));
-    const currentAvg = toNumber(asset.avgPrice, 0);
-    const nextQty = currentQty + buyQty;
-    const nextAvg = ((currentQty * currentAvg) + (buyQty * price)) / nextQty;
-
-    asset.quantity = nextQty;
-    asset.avgPrice = Number(nextAvg.toFixed(4));
-    asset.updatedAt = new Date().toISOString();
-
-    savePortfolio();
-    render();
-    await updateAllData();
+    openTradeDialog("buy", asset.id);
     return;
   }
-
   if (action === "remove-asset") {
     const qty = fmtNumber(toNumber(asset.quantity, 0), 0);
     if (!window.confirm(`Excluir ${asset.ticker} da carteira (${qty} cotas)?
@@ -5022,6 +5167,10 @@ async function boot() {
       return;
     }
     // Analise individual (mesmo resultado do motor em qualquer tela).
+    if (event.target.closest?.("[data-close-trade]")) {
+      closeTradeDialog();
+      return;
+    }
     // Acoes da posicao dentro do painel de detalhes (mesmo tratamento da tabela).
     const overlayAction = event.target.closest?.("#analysisOverlay [data-action]");
     if (overlayAction) {
@@ -5052,7 +5201,10 @@ async function boot() {
     }
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeAssetAnalysis();
+    if (event.key === "Escape") {
+      if (document.getElementById("tradeOverlay")?.classList.contains("open")) closeTradeDialog();
+      else closeAssetAnalysis();
+    }
     if (event.key === "Enter" && event.target?.matches?.('[role="button"][data-analyze], [role="button"][data-goto-tab]')) {
       event.preventDefault();
       event.target.click();

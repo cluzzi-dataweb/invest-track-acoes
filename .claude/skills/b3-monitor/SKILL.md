@@ -38,6 +38,7 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - Consenso `stale` (last-good) nunca e gravado como retrato do pregao.
 
 ## Mudancas que quebram em silencio
+- Compra/venda registradas pelo usuario passam so por `openTradeDialog` -> `registerPurchaseToPortfolio` / `registerSaleFromPortfolio` (linha + e - e painel de detalhes). O id da operacao nasce ao abrir a janela e e conferido antes de gravar (duplo clique nao duplica). Taxas entram no preco medio da compra e reduzem o valor liquido da venda. Botoes de registro tem visual neutro, nunca o verde/vermelho dos selos de recomendacao.
 - Versao unica: `APP_VERSION` (app.js) = `data-app-version` = todo `?v=` e import map do index.html. Lib nova: import map + shim `window.X` + `vercel.json` builds. `test/versioning.test.js` cobre.
 - Arquivos com CRLF (app.js, style.css, index.html): editar normalizando para LF e gravar CRLF; patch textual falha com final de linha misto.
 - Backend em dobro: `server/index.js` (dev) e `api/index.js` (Vercel) — toda rota/health muda nos dois; logica comum vai em `server/*.js` compartilhado. Excecao: `/api/cron/daily-eval` so na Vercel.
