@@ -81,6 +81,8 @@ test('RADAR: sem XP, niveis, missoes, score ou confianca em %', () => {
   const start = appSrc.indexOf('function renderRadar(')
   assert.ok(start > 0, 'radar de oportunidades presente')
   const body = appSrc.slice(start, appSrc.indexOf('\n}\n', start))
-  assert.doesNotMatch(body, /\bXP\b|nivel|level up|missao|missoes|confianca|confidence|score/i)
+  // A nota de atratividade vem do motor (result.score) e so e exibida/ordenada aqui.
+  const shown = body.replace(/scoreSortHeader|sortByScore|decisionWithScore/g, '')
+  assert.doesNotMatch(shown, /\bXP\b|nivel|level up|missao|missoes|confianca|confidence|score/i)
   assert.doesNotMatch(appSrc, /agent-radar-score|mood-excited/)
 })

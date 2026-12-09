@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261211-3";
+const APP_VERSION = "20261212-1";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1518,6 +1518,7 @@ function getMarketSnapshot(ticker) {
     technicalFresh: historyState.usable === true,
     sma50: historyState.usable ? M.calculateSMA(completed, 50) : null,
     rsi: historyState.usable ? M.calculateRSI(completed, 14) : null,
+    volatilityPct: historyState.usable && M.calculateVolatility ? M.calculateVolatility(completed, 60) : null,
     dayDropPct: M.dayChangePct(historical),
     latestVolume: volume.latestVolume,
     avgVolume: volume.avgVolume
@@ -3005,6 +3006,40 @@ function decisionBadge(result, labelOverride = "") {
   return `<span class="badge ${meta.cls}" title="${escapeHtml(result?.headline || "")}">${escapeHtml(labelOverride || (d === "DADOS INSUFICIENTES" ? "SEM DADOS" : d))}</span>`;
 }
 
+// Nota de atratividade (lib/engine.js, result.score): so exibida aqui, nunca calculada.
+function scoreChip(result, ticker) {
+  const s = result?.score;
+  if (!s) return "";
+  const t = escapeHtml(normalizeTicker(ticker || result.ticker));
+  if (!Number.isFinite(s.value)) {
+    return `<button type="button" class="score-chip score-none" data-score="${t}" title="${escapeHtml(`Sem nota: ${s.reason}`)}">Sem nota</button>`;
+  }
+  const hint = `Nota de atratividade ${s.value}/100: ${s.label}${s.cap ? ` (limitada a ${s.cap.max}: ${s.cap.why})` : ""}${s.partial ? " · parcial" : ""}. Nao e probabilidade de lucro. Clique para ver os criterios.`;
+  return `<button type="button" class="score-chip score-${s.tone}" data-score="${t}" title="${escapeHtml(hint)}"><strong>${s.value}</strong><span>/100</span></button>`;
+}
+
+function decisionWithScore(result, ticker) {
+  return `<span class="decision-pair">${decisionBadge(result)}${scoreChip(result, ticker)}</span>`;
+}
+
+const scoreValue = (result) => (Number.isFinite(result?.score?.value) ? result.score.value : -1);
+
+// Ordenacao por nota (por tabela), lembrada neste navegador.
+function scoreSortOn(key) {
+  if (!state.scoreSort) state.scoreSort = parseJsonSafe(localStorage.getItem("b3app_score_sort") || "{}", {});
+  return state.scoreSort[key] === true;
+}
+
+function scoreSortHeader(key) {
+  const on = scoreSortOn(key);
+  return `<button type="button" class="th-sort${on ? " on" : ""}" data-score-sort="${key}" aria-pressed="${on}" title="${on ? "Voltar a ordem padrao" : "Ordenar pela nota de atratividade (maior primeiro)"}">Sugestao do app<span class="th-sort-hint">${on ? "nota &darr;" : "nota"}</span></button>`;
+}
+
+function sortByScore(list, getResult, key) {
+  if (!scoreSortOn(key)) return list;
+  return list.slice().sort((a, b) => scoreValue(getResult(b)) - scoreValue(getResult(a)));
+}
+
 function quoteTagFor(quoteState) {
   if (!quoteState || quoteState.triggerValid || !Number.isFinite(quoteState.price)) return "";
   return `<span class="quote-tag quote-${quoteState.status}">${escapeHtml(quoteState.label)}</span>`;
@@ -3249,8 +3284,8 @@ function renderAttention(rows) {
 }
 
 // Radar de oportunidades (recuperado do app original): ativos da carteira, watchlist
-// e Top 10 com analistas favoraveis, do maior potencial para o menor. Nao ha score
-// inventado: so consenso, numero de analistas, potencial e a sugestao do app.
+// e Top 10 com analistas favoraveis, do maior potencial para o menor (ou pela nota de
+// atratividade do motor, se o usuario escolher). Nada calculado aqui.
 function radarItems(rows) {
   const index = decisionIndexFor(rows);
   return [...index.values()]
@@ -3264,17 +3299,17 @@ function radarItems(rows) {
 function renderRadar(rows) {
   const all = radarItems(rows);
   const onlyBuy = state.radarOnlyBuy === true;
-  const items = (onlyBuy ? all.filter((i) => i.result.decision === "COMPRAR") : all).slice(0, 8);
+  const items = sortByScore(onlyBuy ? all.filter((i) => i.result.decision === "COMPRAR") : all, (i) => i.result, "radar").slice(0, 8);
   const buyCount = all.filter((i) => i.result.decision === "COMPRAR").length;
   const p = engineParams();
   const crit = p ? `potencial de +${p.config.attractiveUpsidePct}% ou mais, pelo menos ${p.config.minAnalysts} analista(s)${p.config.requireBuy ? " e consenso de compra" : ""}` : "";
   const body = items.length
-    ? `<div class="table-wrap"><table class="radar-table cards-on-mobile"><thead><tr><th>Ativo</th><th>Analistas</th><th>Potencial</th><th>Sugestao do app</th></tr></thead><tbody>
+    ? `<div class="table-wrap"><table class="radar-table cards-on-mobile"><thead><tr><th>Ativo</th><th>Analistas</th><th>Potencial</th><th>${scoreSortHeader("radar")}</th></tr></thead><tbody>
         ${items.map((i) => `<tr>
           <td class="cell-asset" data-label="Ativo"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(i.ticker)}">${escapeHtml(i.ticker)}</button> <span class="muted-text">${SOURCE_LABEL[i.source] || ""}</span></td>
           <td data-label="Analistas">${consensusBadge(i.analyst)}</td>
           ${upsideCell(i.result.asset.attractiveness.upsidePct, i.analyst).replace("<td", '<td data-label="Potencial"')}
-          <td data-label="Sugestao do app" title="${escapeHtml(i.result.headline)}">${decisionBadge(i.result)}</td>
+          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(i.result.headline)}">${decisionWithScore(i.result, i.ticker)}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<p class="muted-text">${onlyBuy ? "Nenhum ativo com sugestao de compra agora." : "Nenhum ativo com analistas favoraveis entre carteira, watchlist e Top 10."}</p>`;
@@ -3334,7 +3369,7 @@ function portfolioRowHtml(row) {
       <td class="num ${pnlCls}" data-label="Resultado">${fmtCurrency(row.pnlValue)}<span class="sub">${fmtPct(row.pnlPct)}</span></td>
       <td class="cell-rec" data-label="Analistas">${consensusBadge(row.analyst)}</td>
       ${upsideCell(row.upsidePct, row.analyst).replace("<td", '<td data-label="Potencial"')}
-      <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(row.decision.headline)}">${decisionBadge(row.decision)}${trailingPendingTag(row.decision)}</td>
+      <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(row.decision.headline)}">${decisionWithScore(row.decision, ticker)}${trailingPendingTag(row.decision)}</td>
     </tr>`;
 }
 
@@ -3430,11 +3465,11 @@ function renderPortfolioPanel(rows) {
               <th class="num">Resultado</th>
               <th>Analistas</th>
               <th class="num" title="Ate o preco-alvo medio dos analistas">Potencial</th>
-              <th>Sugestao do app</th>
+              <th>${scoreSortHeader("portfolio")}</th>
             </tr>
           </thead>
           <tbody>
-            ${rows.map(portfolioRowHtml).join("") || '<tr><td colspan="9" class="empty">Nenhum ativo cadastrado. Use "+ Adicionar ativo".</td></tr>'}
+            ${sortByScore(rows, (row) => row.decision, "portfolio").map(portfolioRowHtml).join("") || '<tr><td colspan="9" class="empty">Nenhum ativo cadastrado. Use "+ Adicionar ativo".</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -3787,7 +3822,7 @@ function renderAssetAnalysis(ticker) {
         ${analystSection(item.analyst, toNumber(item.price, NaN))}
         <section class="app-box">
           <h4>Sugestao do app</h4>
-          <div>${decisionBadge(r)}</div>
+          <div>${decisionWithScore(r, item.ticker)}</div>
           <p class="analysis-headline">${escapeHtml(r.headline)}</p>
           <p class="muted-text">${r.context === "watch" ? "Avaliacao para entrada." : "Considera suas protecoes, o peso na carteira e seus criterios, alem dos analistas."}</p>
         </section>
@@ -3804,6 +3839,7 @@ function renderAssetAnalysis(ticker) {
         <section><h4>Contra</h4>${list(r.contrary, "Nenhum fator contrario com os dados disponiveis.")}</section>
       </div>
       <section><h4>O que pode mudar a sugestao</h4>${list(r.conditions, "-")}</section>
+      ${scoreSection(r.score, list)}
       <details class="analysis-tech">
         <summary>Mais detalhes</summary>
         <div class="dim-grid">
@@ -3824,6 +3860,32 @@ function renderAssetAnalysis(ticker) {
         </ul>
       </details>
     </aside>`;
+}
+
+function scoreSection(s, list) {
+  if (!s) return "";
+  if (!Number.isFinite(s.value)) {
+    return `<section class="score-section" id="scoreSection"><h4>Nota de atratividade <span class="score-chip score-none">Sem nota</span></h4><p class="muted-text">${escapeHtml(s.reason)}</p></section>`;
+  }
+  const rows = s.components.map((c) => `
+    <tr>
+      <td>${escapeHtml(c.label)}</td>
+      <td class="num">${c.effectiveWeight !== c.weight ? `${String(c.effectiveWeight).replace(".", ",")}%` : `${c.weight}%`}</td>
+      <td class="num"><span class="score-bar"><i style="width:${c.score}%"></i></span> ${c.score}</td>
+      <td class="muted-text">${escapeHtml(c.detail)}</td>
+    </tr>`).join("");
+  return `
+    <section class="score-section" id="scoreSection">
+      <h4>Nota de atratividade <span class="score-chip score-${s.tone}"><strong>${s.value}</strong><span>/100</span></span> <span class="score-label">${escapeHtml(s.label)}</span></h4>
+      <p class="muted-text small">Mede a atratividade pelos criterios abaixo; nao e probabilidade de lucro e nao substitui a sugestao do app.${s.cap ? ` Nota calculada ${s.raw}, limitada a ${s.cap.max} porque ${escapeHtml(s.cap.why)}.` : ""}${s.partial ? " Sem todos os criterios: pesos redistribuidos entre os disponiveis." : ""}</p>
+      <div class="table-wrap"><table class="score-table"><thead><tr><th>Criterio</th><th class="num">Peso</th><th class="num">Pontos (0-100)</th><th>Base</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="analysis-cols">
+        <section><h4>Favorecem a nota</h4>${list(s.favorable, "Nenhum fator favoravel.")}</section>
+        <section><h4>Prejudicam a nota</h4>${list(s.contrary, "Nenhum fator contrario.")}</section>
+      </div>
+      ${s.unavailable.length ? `<p class="warn-text">Indisponivel: ${escapeHtml(s.unavailable.join("; "))}</p>` : ""}
+      <p class="muted-text small">${s.sources.map(escapeHtml).join("<br>")}</p>
+    </section>`;
 }
 
 function openAssetAnalysis(ticker) {
@@ -4010,7 +4072,7 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
   if (!panel) return;
   const index = decisionIndexFor(rows);
 
-  const rowsHtml = state.top10
+  const rowsHtml = sortByScore(state.top10, (item) => index.get(normalizeTicker(item.ticker))?.result, "top10")
     .map((item) => {
       const evaluated = index.get(normalizeTicker(item.ticker));
       const analyst = evaluated?.analyst || { available: true, analystsCount: item.analystsCount, targetMean: item.targetMean, targetMax: item.targetMax, recommendationRaw: item.recommendation };
@@ -4023,7 +4085,7 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
           <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
           <td class="num" data-label="Preco-alvo medio">${fmtCurrency(item.targetMean)}</td>
           ${upsideCell(upside, analyst).replace("<td", '<td data-label="Potencial"')}
-          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionBadge(evaluated.result)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
+          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? `${decisionWithScore(evaluated.result, item.ticker)}${evaluated.source === "carteira" ? ' <span class="muted-text">na carteira</span>' : ""}` : "-"}</td>
           <td class="cell-actions">
             <button type="button" class="small" data-action="add-top10-watchlist" data-ticker="${item.ticker}">+ Watchlist</button>
             <button type="button" class="small" data-action="add-top10-portfolio" data-ticker="${item.ticker}">+ Carteira</button>
@@ -4051,7 +4113,7 @@ function renderTop10Panel(rows = getComputedPortfolioRows()) {
             <th>Analistas</th>
             <th class="num">Preco-alvo medio</th>
             <th class="num">Potencial</th>
-            <th>Sugestao do app</th>
+            <th>${scoreSortHeader("top10")}</th>
             <th class="cell-actions">Adicionar</th>
           </tr>
         </thead>
@@ -4439,7 +4501,7 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
   if (!panel) return;
   const index = decisionIndexFor(rows);
 
-  const rowsHtml = state.watchlist
+  const rowsHtml = sortByScore(state.watchlist, (item) => index.get(normalizeTicker(item.ticker))?.result, "watch")
     .map((item) => {
       const ticker = normalizeTicker(item.ticker);
       const evaluated = index.get(ticker);
@@ -4455,7 +4517,7 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
           <td class="num" data-label="Preco desejado" title="${atDesired ? "Cotacao no seu preco desejado ou abaixo" : ""}">${fmtCurrency(desired)}</td>
           <td class="cell-rec" data-label="Analistas">${consensusBadge(analyst)}</td>
           ${upsideCell(toNumber(evaluated?.result?.upsidePct, NaN), analyst).replace("<td", '<td data-label="Potencial"')}
-          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? decisionBadge(evaluated.result) : "-"}</td>
+          <td class="cell-decision" data-label="Sugestao do app" title="${escapeHtml(evaluated?.result.headline || "")}">${evaluated ? decisionWithScore(evaluated.result, ticker) : "-"}</td>
           <td data-label="Observacao">${escapeHtml(item.notes || "-")}</td>
           <td class="cell-actions"><button type="button" class="small danger-text" data-action="remove-watch" data-id="${item.id}">Remover</button></td>
         </tr>
@@ -4501,7 +4563,7 @@ function renderWatchlistPanel(rows = getComputedPortfolioRows()) {
             <th class="num">Preco desejado</th>
             <th>Analistas</th>
             <th class="num">Potencial</th>
-            <th>Sugestao do app</th>
+            <th>${scoreSortHeader("watch")}</th>
             <th>Observacao</th>
             <th class="cell-actions"></th>
           </tr>
@@ -5326,6 +5388,20 @@ async function boot() {
     }
     if (event.target.closest?.("[data-close-analysis]")) {
       closeAssetAnalysis();
+      return;
+    }
+    const chip = event.target.closest?.("button[data-score]");
+    if (chip) {
+      openAssetAnalysis(chip.getAttribute("data-score"));
+      document.getElementById("scoreSection")?.scrollIntoView({ block: "start" });
+      return;
+    }
+    const sortBtn = event.target.closest?.("[data-score-sort]");
+    if (sortBtn) {
+      const key = sortBtn.getAttribute("data-score-sort");
+      state.scoreSort = { ...(state.scoreSort || {}), [key]: !scoreSortOn(key) };
+      localStorage.setItem("b3app_score_sort", JSON.stringify(state.scoreSort));
+      render();
       return;
     }
     const analyze = event.target.closest?.("[data-analyze]");
