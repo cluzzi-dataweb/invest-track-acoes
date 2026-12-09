@@ -1,9 +1,21 @@
 ---
 name: b3-monitor
-description: Use before changing decisions, quotes, alerts, trailing, screens, versioning or tests in the B3 Monitor app (app.js, lib/*.js, server/, api/). Holds the data-quality and no-contradiction rules learned in F0-F1 and the cheapest way to verify a change.
+description: Use before changing decisions, quotes, alerts, trailing, screens, versioning or tests in the B3 Monitor app (app.js, lib/*.js, server/, api/). Holds the app's scope (personal portfolio + analyst recommendations, no expansion), the data-quality and no-contradiction rules, and the cheapest way to verify a change.
 ---
 
 # B3 Monitor — regras de trabalho
+
+## Objetivo e escopo (definitivo, aprovado em 2026-12-08)
+- App PESSOAL: controlar as acoes e FIIs do usuario (carteira, compras, vendas, watchlist, Top 10, radar de oportunidades, alertas, configuracoes, sincronizacao, backups) e acompanhar as recomendacoes dos analistas.
+- Foco: modernizacao visual (grafite), praticidade, apresentacao inteligente e confiabilidade. SEM expansao de funcionalidades; nada novo (tela, coleta, tabela, migration, rotina) sem autorizacao explicita. Na duvida, simplificar e reaproveitar o codigo existente.
+- Carteira e o elemento principal da tela; menos cliques; atualizacao automatica; funciona no computador e no celular.
+- Analistas x app: opiniao dos analistas (consenso, n de analistas, distribuicao, preco-alvo, potencial, data da CONSULTA) e sugestao do app sao coisas separadas e visualmente distintas. Data da consulta nunca e apresentada como data de publicacao (Yahoo nao informa publicacao).
+- Distinguir sempre: sem cobertura (comum em FII; dizer que e limitacao da fonte, nunca inventar recomendacao) x desatualizado (ultimo valor bom, com data) x falha de comunicacao.
+- Rotulo de consenso unico em todas as telas. Nao forcar comprar/manter/vender; media de 50 dias e complemento, nunca bloqueio obrigatorio da compra.
+- Configuracao exibida tem de ter efeito; tecnico fica em "Avancado". Exclusoes e limpezas pedem confirmacao.
+- A F2B (fundamentos CVM, centenas de empresas) esta SUSPENSA na branch `feat/f2b-fundamentos`: nao publicar, nao aplicar migration, nao coletar. Infra F2A ja publicada fica como esta.
+- Preservar seguranca e integridade ja feitas (sincronizacao versionada, backups, motor unico, protecoes do historico).
+- Producao so com aprovacao; antes, versao em ambiente de teste com capturas das telas principais.
 
 ## Decisao: um motor so
 - Toda decisao exibida sai de `lib/engine.js` (`evaluate`). Telas (central, carteira, alertas, Top 10, watchlist, Orion, analise) leem `row.decision` ou `decisionIndexFor(rows)`. Nunca escrever `finalSignal = "COMPRAR"` ou motivo fora do motor (`test/consistency.test.js` barra).
@@ -19,7 +31,7 @@ description: Use before changing decisions, quotes, alerts, trailing, screens, v
 - Calendario B3: 2026 oficial; outros anos estimados (`calendarEstimated`), mostrar como tal.
 - Trailing: maxima so e usada com meta valida (`isTrailingReliable`). `createdAt` e data PRESUMIDA: nunca corrige maxima sozinho (vira revisao). Meta e audit sincronizam na nuvem.
 - Peso com cotacoes faltando e limite superior (`≤`): aporte bloqueado ate confirmar.
-- Cadastro (F2A, `server/cvmAssetMap.js`): tipo por evidencia (CVM confirma, Yahoo `quoteType` so indica; sufixo "11" nunca decide). Codigo inativo so com evidencia: CNPJ informa outro codigo no FCA atual, cadastro cancelado, Categoria B, fim de listagem ou evento curado com fonte (`server/tickerEvents.js`). FCA tem erros autodeclarados (RAIZ4 com fim de negociacao em 2021; Marfrig informa "ADR" como codigo): fim antigo sem fim de listagem e ignorado. Trocas antigas exigem FCA de 5 anos (TRPL4 sumiu em 2023). FII: so 12 meses sem informe; atraso e comum. Fora do cadastro/desatualizado = sem efeito (R18 so com evidencia).
+- Cadastro (F2A ja publicado, manter sem expandir; `server/cvmAssetMap.js`): tipo por evidencia (CVM confirma, Yahoo `quoteType` so indica; sufixo "11" nunca decide). Codigo inativo so com evidencia: CNPJ informa outro codigo no FCA atual, cadastro cancelado, Categoria B, fim de listagem ou evento curado com fonte (`server/tickerEvents.js`). FCA tem erros autodeclarados (RAIZ4 com fim de negociacao em 2021; Marfrig informa "ADR" como codigo): fim antigo sem fim de listagem e ignorado. Trocas antigas exigem FCA de 5 anos (TRPL4 sumiu em 2023). FII: so 12 meses sem informe; atraso e comum. Fora do cadastro/desatualizado = sem efeito (R18 so com evidencia).
 - Consenso `stale` (last-good) nunca e gravado como retrato do pregao.
 
 ## Mudancas que quebram em silencio
