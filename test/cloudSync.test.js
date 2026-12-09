@@ -103,3 +103,50 @@ test('maxima do trailing e sua validacao vem do mesmo lado (decisao igual entre 
   assert.equal(merged.trailingMeta.WEGE3.value, 50)
   assert.deepEqual(merged.trailingAudit.map((a) => a.id).sort(), ['c1', 'l1'])
 })
+
+test('describeDivergence lista diferencas de posicao, ativos de um lado so, vendas e configuracoes', async () => {
+  const { describeDivergence } = await import('../lib/cloudSync.js')
+  const local = {
+    portfolio: [
+      { ticker: 'ITUB4', quantity: 400, avgPrice: 31.1375, updatedAt: '2026-12-09T12:00:00.000Z' },
+      { ticker: 'PETR4', quantity: 150, avgPrice: 36.4, updatedAt: '2026-12-01T00:00:00.000Z' },
+      { ticker: 'NOVO3', quantity: 10, avgPrice: 5 },
+    ],
+    salesHistory: [{ id: 's-local' }, { id: 's-both' }],
+    settings: { autoRefreshMs: 600000, opportunityMinUpsidePct: 30 },
+  }
+  const cloud = {
+    portfolio: [
+      { ticker: 'ITUB4', quantity: 300, avgPrice: 31.5, updatedAt: '2026-12-01T00:00:00.000Z' },
+      { ticker: 'PETR4', quantity: 150, avgPrice: 36.4, updatedAt: '2026-12-01T00:00:00.000Z' },
+      { ticker: 'VALE3', quantity: 120, avgPrice: 61 },
+    ],
+    salesHistory: [{ id: 's-both' }, { id: 's-cloud' }],
+    settings: { autoRefreshMs: 600000, opportunityMinUpsidePct: 25 },
+  }
+  const d = describeDivergence(local, cloud)
+  assert.deepEqual(d.changed, [{ ticker: 'ITUB4', local: { quantity: 400, avgPrice: 31.1375 }, cloud: { quantity: 300, avgPrice: 31.5 }, newer: 'local' }])
+  assert.deepEqual(d.onlyLocal, ['NOVO3'])
+  assert.deepEqual(d.onlyCloud, ['VALE3'])
+  assert.equal(d.salesOnlyLocal, 1)
+  assert.equal(d.salesOnlyCloud, 1)
+  assert.deepEqual(d.settings, ['opportunityMinUpsidePct'])
+  const same = describeDivergence(cloud, cloud)
+  assert.equal(same.changed.length + same.onlyLocal.length + same.onlyCloud.length + same.salesOnlyLocal + same.settings.length, 0)
+})
+
+test('app: recarregar a pagina compara com a nuvem antes de aplicar; sessao vencida e indicador fiel', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../app.js', import.meta.url), 'utf8')
+  const load = src.slice(src.indexOf('async function loadLegacyCloudData('), src.indexOf('async function mergeCloudBeforePush('))
+  // sem resolvedor explicito, pergunta (nunca aplica a nuvem por cima do que so existe aqui)
+  assert.match(load, /if \(localOnly\.total > 0\) \{/)
+  assert.match(load, /confirmLocalOnlyMerge\(lo, d\)/)
+  assert.match(load, /saveLocalBeforeCloud\(localPayload\)/)
+  const ind = src.slice(src.indexOf('function getSyncIndicator('), src.indexOf('function renderSidebarStatus('))
+  assert.match(ind, /s\.expired/)
+  assert.match(ind, /case "sincronizada": return \{ tone: "ok"/)
+  assert.doesNotMatch(ind, /if \(state\.session\.user\) return \{ tone: "ok"/)
+  const restore = src.slice(src.indexOf('async function restoreCloudSession('), src.indexOf('function friendlyCloudError('))
+  assert.match(restore, /clearAuthSession\(\);\s*state\.session\.expired = true;/)
+})

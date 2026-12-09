@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261211-2";
+const APP_VERSION = "20261211-3";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -22,6 +22,7 @@ const STORAGE_KEYS = {
   // Conta dona dos dados deste navegador e copias guardadas de outras contas (::u:<id>).
   localOwner: "b3app_local_owner",
   accountStash: "b3app_account_stash",
+  localBeforeCloud: "b3app_local_before_cloud",
   notifyPromptShown: "b3app_notify_prompt_shown",
   legacyCloudAvailable: "b3app_legacy_cloud_available",
   // Historico de decisoes e fila de envio: separados por conta (sufixo ::u:<id> ou ::anon).
@@ -256,7 +257,11 @@ const state = {
     user: null,
     cloudStatus: "local",
     lastCloudSyncAt: null,
-    cloudSyncTimer: null
+    cloudSyncTimer: null,
+    // Sessao recusada pelo servidor (token vencido ou segredo trocado): precisa entrar de novo.
+    expired: false,
+    // Token guardado, mas o servidor nao respondeu ao conferir a sessao.
+    restoreFailed: false
   }
 };
 
@@ -485,7 +490,7 @@ async function fetchApiJson(path, options = {}) {
 function getCloudStatusText() {
   const accountText = state.session.user
     ? `conta ${state.session.user.email}`
-    : "sem conta conectada";
+    : state.session.expired ? "sessao vencida: entre de novo em Configuracoes > Conta" : "sem conta conectada";
   if (state.apiHealth.cloudReachable === false) {
     return `${accountText} | nuvem indisponivel (seus dados locais seguem salvos)`;
   }
@@ -774,6 +779,8 @@ async function loginCloudAccount(email, password) {
   state.session.user = payload.user;
   state.session.cloudStatus = "conectada";
   state.session.lastCloudSyncAt = null;
+  state.session.expired = false;
+  state.session.restoreFailed = false;
   claimLocalDataFor(payload.user);
   return payload;
 }
@@ -788,14 +795,20 @@ async function restoreCloudSession() {
     const payload = await authJson("/api/auth/me", { method: "GET" });
     state.session.user = payload.user;
     state.session.cloudStatus = "conectada";
+    state.session.expired = false;
+    state.session.restoreFailed = false;
     claimLocalDataFor(payload.user);
     return true;
   } catch (error) {
     const is401 = String(error?.message || "").startsWith("401");
     if (is401) {
+      // Antes isto deixava o app em "So local" sem explicar: a sessao venceu.
+      // Os dados locais continuam intactos (so o token sai).
       clearAuthSession();
+      state.session.expired = true;
     } else {
       state.session.cloudStatus = "local";
+      state.session.restoreFailed = true;
     }
     return false;
   }
@@ -1015,16 +1028,23 @@ async function loadLegacyCloudData(options = {}) {
       return "empty";
     }
 
+    // Compara SEMPRE antes de trocar os dados (inclusive ao recarregar a pagina): o que
+    // so existe ou e mais novo aqui nunca e substituido pela nuvem sem perguntar.
     const cloudSync = window.CloudSync;
-    if (typeof options.resolveConflict === "function" && cloudSync &&
-        typeof cloudSync.findLocalOnlyItems === "function" && typeof cloudSync.mergePayloads === "function") {
+    if (cloudSync && typeof cloudSync.findLocalOnlyItems === "function" && typeof cloudSync.mergePayloads === "function") {
       const localPayload = buildLegacyCloudPayload();
       const localOnly = cloudSync.findLocalOnlyItems(localPayload, cloudData);
-      if (localOnly.total > 0 && options.resolveConflict(localOnly) === "merge") {
-        applyLegacyCloudPayload(cloudSync.mergePayloads(localPayload, cloudData));
-        setLegacyCloudAvailability(true);
-        state.session.cloudStatus = "pendente";
-        return "merged";
+      if (localOnly.total > 0) {
+        const details = typeof cloudSync.describeDivergence === "function" ? cloudSync.describeDivergence(localPayload, cloudData) : null;
+        const resolve = typeof options.resolveConflict === "function" ? options.resolveConflict : (lo, d) => (confirmLocalOnlyMerge(lo, d) ? "merge" : "cloud");
+        if (resolve(localOnly, details) === "merge") {
+          applyLegacyCloudPayload(cloudSync.mergePayloads(localPayload, cloudData));
+          setLegacyCloudAvailability(true);
+          state.session.cloudStatus = "pendente";
+          return "merged";
+        }
+        // Escolheu so a nuvem: o estado local fica guardado (vai junto no "Exportar backup").
+        saveLocalBeforeCloud(localPayload);
       }
     }
 
@@ -1146,10 +1166,18 @@ async function runLegacyCloudSync(showMessage = false) {
     }
     return true;
   } catch (error) {
-    state.session.cloudStatus = "erro";
+    if (/^401/.test(String(error?.message || ""))) {
+      clearAuthSession();
+      state.session.expired = true;
+    } else {
+      state.session.cloudStatus = "erro";
+    }
+    render();
     updateStatusLine();
     if (showMessage) {
-      window.alert(`Falha ao salvar dados na nuvem. ${friendlyCloudError(error)}`.trim());
+      window.alert(state.session.expired
+        ? "Sua sessao venceu. Entre de novo em Configuracoes > Conta; seus dados locais continuam salvos neste navegador."
+        : `Falha ao salvar dados na nuvem. ${friendlyCloudError(error)}`.trim());
     }
     return false;
   }
@@ -1164,7 +1192,8 @@ function exportPortfolioBackup() {
   const payload = {
     ...buildLegacyCloudPayload(),
     decisionHistory: state.decisionHistory,
-    upgradeBackup: readUpgradeBackup()
+    upgradeBackup: readUpgradeBackup(),
+    localBeforeCloud: readLocalBeforeCloud()
   };
   const backup = window.Backup.buildBackup(payload, new Date().toISOString());
   const stamp = new Date().toISOString().slice(0, 10);
@@ -1210,7 +1239,31 @@ async function importPortfolioBackup(file) {
   await restorePayload(result.data);
 }
 
-function confirmLocalOnlyMerge(localOnly) {
+function saveLocalBeforeCloud(payload) {
+  try {
+    localStorage.setItem(`${STORAGE_KEYS.localBeforeCloud}::${ownerScope()}`, JSON.stringify({ at: new Date().toISOString(), data: payload }));
+  } catch {
+    // Sem espaco: a copia de versao (upgrade backup) continua disponivel.
+  }
+}
+
+function readLocalBeforeCloud() {
+  return parseJsonSafe(localStorage.getItem(`${STORAGE_KEYS.localBeforeCloud}::${ownerScope()}`) || "null", null);
+}
+
+function divergenceLines(d) {
+  if (!d) return [];
+  const out = [];
+  const q = (p) => `${fmtNumber(p.quantity, Number.isInteger(p.quantity) ? 0 : 2)} a ${fmtCurrency(p.avgPrice)}`;
+  for (const c of d.changed.slice(0, 8)) out.push(`${c.ticker}: aqui ${q(c.local)} | nuvem ${q(c.cloud)} (mais recente: ${c.newer})`);
+  if (d.changed.length > 8) out.push(`... e mais ${d.changed.length - 8} posicao(oes) diferentes`);
+  if (d.onlyCloud.length) out.push(`So na nuvem: ${d.onlyCloud.slice(0, 8).join(", ")}${d.onlyCloud.length > 8 ? "..." : ""}`);
+  if (d.salesOnlyCloud) out.push(`${d.salesOnlyCloud} venda(s) so na nuvem`);
+  if (d.settings.length) out.push(`Configuracoes diferentes: ${d.settings.join(", ")} (fica o valor da nuvem; o daqui vai para a copia de seguranca)`);
+  return out;
+}
+
+function confirmLocalOnlyMerge(localOnly, details = null) {
   const parts = [];
   if (localOnly.portfolio.length > 0) {
     parts.push(`${localOnly.portfolio.length} ativo(s) na carteira: ${localOnly.portfolio.slice(0, 8).join(", ")}${localOnly.portfolio.length > 8 ? "..." : ""}`);
@@ -1222,10 +1275,12 @@ function confirmLocalOnlyMerge(localOnly) {
     parts.push(`${localOnly.watchlist.length} item(ns) na watchlist`);
   }
 
+  const diffLines = divergenceLines(details);
   return window.confirm(
     "Este navegador tem dados que NAO estao na sua nuvem:\n\n- " + parts.join("\n- ") +
-    "\n\nOK = juntar com a carteira da nuvem (recomendado)" +
-    "\nCancelar = descartar esses itens e usar so os dados da nuvem"
+    (diffLines.length ? "\n\nComparacao com a nuvem:\n- " + diffLines.join("\n- ") : "") +
+    "\n\nOK = juntar com a carteira da nuvem (recomendado; em cada ativo fica a versao mais recente e nenhuma venda se perde)" +
+    "\nCancelar = usar so os dados da nuvem (os dados deste navegador ficam guardados como copia e vao no Exportar backup)"
   );
 }
 
@@ -2425,12 +2480,26 @@ function syncPortfolioAlerts() {
   }
 }
 
+// Estado REAL da sincronizacao (antes: "Sincronizado" bastava haver usuario, e sessao
+// vencida aparecia como "So local" sem explicacao).
 function getSyncIndicator() {
-  if (state.isUpdating) return { tone: "busy", text: "Atualizando" };
-  if (state.lastUpdateErrorAt || state.apiHealth.status === "error") return { tone: "bad", text: "Offline" };
-  if (state.apiHealth.cloudReachable === false) return { tone: "warn", text: "Nuvem off" };
-  if (state.session.user) return { tone: "ok", text: "Sincronizado" };
-  return { tone: "warn", text: "So local" };
+  const s = state.session;
+  if (s.expired) return { tone: "warn", text: "Entrar de novo", hint: "Sua sessao venceu. Entre de novo em Configuracoes > Conta. Os dados deste navegador continuam salvos." };
+  if (!s.user) {
+    if (s.token && s.restoreFailed) return { tone: "warn", text: "Sem conexao", hint: "Nao foi possivel conferir sua conta agora. Os dados ficam salvos neste navegador; recarregue mais tarde." };
+    if (s.token) return { tone: "busy", text: "Conectando", hint: "Conferindo sua conta." };
+    return { tone: "warn", text: "So local", hint: "Nenhuma conta conectada: os dados ficam so neste navegador. Entre em Configuracoes > Conta." };
+  }
+  if (state.apiHealth.cloudReachable === false) return { tone: "warn", text: "Nuvem off", hint: "Nuvem indisponivel agora; seus dados locais seguem salvos e serao enviados depois." };
+  switch (s.cloudStatus) {
+    case "sincronizada": return { tone: "ok", text: "Sincronizado", hint: s.lastCloudSyncAt ? `Salvo na nuvem em ${fmtDate(s.lastCloudSyncAt)}.` : "Salvo na nuvem." };
+    case "sincronizando":
+    case "pendente":
+    case "conectada": return { tone: "busy", text: "Sincronizando", hint: "Enviando ou conferindo os dados na nuvem." };
+    case "sem backup": return { tone: "warn", text: "Sem copia", hint: "A nuvem ainda nao tem copia destes dados." };
+    case "erro": return { tone: "bad", text: "Erro na nuvem", hint: "A ultima sincronizacao falhou; os dados locais seguem salvos. Use Configuracoes > Conta > Salvar na nuvem." };
+    default: return { tone: "warn", text: "Nao sincronizado", hint: String(s.cloudStatus || "") };
+  }
 }
 
 function renderSidebarStatus(stats) {
@@ -2441,7 +2510,7 @@ function renderSidebarStatus(stats) {
   box.innerHTML = `
     <div class="side-status-head">
       <span class="card-label">Carteira</span>
-      <span class="sync sync-${sync.tone}">${sync.text}</span>
+      <span class="sync sync-${sync.tone}" role="button" tabindex="0" data-open-account title="${escapeHtml(sync.hint || "")}">${sync.text}</span>
     </div>
     <div class="side-status-value">${stats ? fmtCurrency(stats.current) : "-"}</div>
     ${Number.isFinite(pnlPct) && stats?.assets ? `<div class="side-status-sub ${pnlPct >= 0 ? "positive" : "negative"}">${fmtPct(pnlPct)} no total</div>` : ""}
@@ -2457,6 +2526,7 @@ function updateStatusLine() {
     const sync = getSyncIndicator();
     syncEl.className = `sync sync-${sync.tone}`;
     syncEl.textContent = sync.text;
+    syncEl.title = sync.hint || "";
   }
   window.requestAnimationFrame(() => { line.title = line.textContent; });
   const apiStatus = getApiStatusText();
@@ -4899,9 +4969,9 @@ function bindEvents() {
           await loginCloudAccount(email, password);
           let mergedCount = 0;
           const status = await loadLegacyCloudData({
-            resolveConflict: (localOnly) => {
+            resolveConflict: (localOnly, details) => {
               mergedCount = localOnly.total;
-              return confirmLocalOnlyMerge(localOnly) ? "merge" : "cloud";
+              return confirmLocalOnlyMerge(localOnly, details) ? "merge" : "cloud";
             }
           });
 
@@ -5300,7 +5370,8 @@ async function boot() {
 
   const restored = await restoreCloudSession();
   if (restored) {
-    await loadLegacyCloudData();
+    const loadStatus = await loadLegacyCloudData();
+    if (loadStatus === "merged" || (loadStatus === "empty" && localHasData())) await syncLegacyCloudData(false);
     await pullDecisionHistory();
     render();
     updateStatusLine();
@@ -5312,6 +5383,10 @@ async function boot() {
   });
   // Restaurar padroes do motor (delegado: o painel e re-renderizado).
   document.addEventListener("click", (event) => {
+    if (event.target.closest?.("[data-open-account]")) {
+      document.querySelector('[data-tab="settings"]')?.click();
+      return;
+    }
     if (event.target.closest?.("#btnForceRefresh")) {
       forceRefreshMarketData();
       return;
