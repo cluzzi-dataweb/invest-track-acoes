@@ -7,7 +7,8 @@
 const B3_URL = 'https://sistemaswebb3-listados.b3.com.br/listedCompaniesProxy/CompanyCall/GetListedSupplementCompany/'
 const OK_TTL_MS = 12 * 60 * 60 * 1000
 const FAIL_TTL_MS = 30 * 60 * 1000
-const KEEP_DAYS = 400
+// 5 anos: cobre o acumulado desde a entrada do ativo no app (a lista da B3 e pequena).
+const KEEP_DAYS = 1830
 
 const TYPE_LABEL = { 'JRS CAP PROPRIO': 'JCP', DIVIDENDO: 'DIVIDENDO', RENDIMENTO: 'RENDIMENTO', AMORTIZACAO: 'AMORTIZACAO' }
 

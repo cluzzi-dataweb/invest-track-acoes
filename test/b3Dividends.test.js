@@ -12,7 +12,7 @@ const PETR = [{ cashDividends: [
   row('BRPETRACNOR9', 'DIVIDENDO', '0,36193960000', '21/12/2026', '22/03/2027'),
   row('BRPETRACNPR6', 'DIVIDENDO', '0,36193960000', '21/12/2026', '22/03/2027'),
   row('BRPETRACNPR6', 'JRS CAP PROPRIO', '0,59366387000', '21/12/2026', '22/02/2027'),
-  row('BRPETRACNPR6', 'JRS CAP PROPRIO', '0,20000000000', '01/06/2024', '20/08/2024'), // antigo: fora
+  row('BRPETRACNPR6', 'JRS CAP PROPRIO', '0,20000000000', '01/06/2019', '20/08/2019'), // mais de 5 anos: fora
 ] }]
 
 test('emissor = 4 letras do ticker; formato fora do padrao nao consulta', () => {
@@ -97,4 +97,14 @@ test('rota nos dois backends; app usa B3 pela data de pagamento e o Yahoo so com
   assert.match(app, /function monthDividendsFor[\s\S]*?e\.paymentDate\.startsWith\(month\)[\s\S]*?source: "yahoo"/)
   assert.match(app, /JCP_WITHHOLDING = 0\.15/)
   assert.match(app, /held\(nextDayKey\(e\.dataCom\)\)/, 'direito = posse ate o fim da data com')
+})
+
+test('recebido desde a entrada: so pagos, data com a partir do cadastro, JCP liquido, amortizacao fora', () => {
+  const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8')
+  const fn = app.slice(app.indexOf('function receivedDividendsFor('), app.indexOf('function fmtIsoFull('))
+  assert.match(fn, /e\.paymentDate && e\.paymentDate <= today && e\.dataCom >= from/)
+  assert.match(fn, /e\.type === "JCP" \? gross \* \(1 - JCP_WITHHOLDING\)/)
+  assert.match(fn, /filter\(\(e\) => e\.type !== "AMORTIZACAO"\)/)
+  assert.match(fn, /const partial = since < windowStart/, 'B3 so tem 12 meses: entrada anterior vira parcial')
+  assert.match(app, /\$\{rows\.length \? renderReceivedDividends\(rows\) : ""\}/)
 })

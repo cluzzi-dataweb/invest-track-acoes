@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261230-3";
+const APP_VERSION = "20261230-4";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1932,6 +1932,7 @@ function tipHtmlFor(key) {
   if (kind === "decision") return tipDecisionHtml(data);
   if (kind === "consensus") return tipConsensusHtml(data);
   if (kind === "dividend") return tipDividendHtml(data);
+  if (kind === "received") return tipReceivedHtml(data);
   return "";
 }
 
@@ -3673,6 +3674,121 @@ function nextExDateHtml(analyst) {
   return `<span class="next-ex" title="Proxima data ex informada pelo Yahoo Finance (valor ainda nao divulgado pela fonte). Comprando ate a vespera, a cota tem direito.">Proxima data ex ${fmtIsoDay(key)}/${key.slice(2, 4)}</span>`;
 }
 
+// Recebido desde a entrada do ativo no app (data de cadastro; sem ela, a 1a compra registrada):
+// so proventos da B3 ja PAGOS, com data com a partir da entrada e cotas com direito pelas operacoes.
+function receivedDividendsFor(asset, nowMs = Date.now()) {
+  const M = window.MarketData;
+  const C = window.B3Calendar;
+  if (!M?.heldQuantityOn || !C?.brtDateKey || !asset) return null;
+  const ticker = normalizeTicker(asset.ticker);
+  const b3 = state.b3DividendCache.get(ticker)?.data;
+  const createdMs = Date.parse(asset.createdAt);
+  const firstBuy = (Array.isArray(asset.purchases) ? asset.purchases : []).map((p) => String(p?.date || "").slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort()[0];
+  const since = Number.isFinite(createdMs) ? C.brtDateKey(createdMs) : firstBuy || "";
+  const base = { ticker, since, sinceKind: Number.isFinite(createdMs) ? "cadastro" : "compra" };
+  if (!since) return { ...base, status: "sem-data" };
+  if (!b3?.available || !Array.isArray(b3.items)) return { ...base, status: b3 ? "sem-b3" : "carregando" };
+  const today = C.brtDateKey(nowMs);
+  // A B3 so informa os ultimos 12 meses: entrada anterior conta a partir dai (marcado como parcial).
+  const window12 = new Date(`${today}T12:00:00Z`);
+  window12.setUTCFullYear(window12.getUTCFullYear() - 1);
+  const windowStart = window12.toISOString().slice(0, 10);
+  const partial = since < windowStart;
+  const from = partial ? windowStart : since;
+  const sales = state.salesHistory.filter((x) => normalizeTicker(x.ticker) === ticker);
+  let certain = true;
+  const events = b3.items
+    .filter((e) => e.paymentDate && e.paymentDate <= today && e.dataCom >= from)
+    .map((e) => {
+      const h = M.heldQuantityOn(nextDayKey(e.dataCom), { quantity: asset.quantity, purchases: asset.purchases, sales, createdAt: asset.createdAt });
+      if (!h.certain) certain = false;
+      const gross = h.quantity * e.rate;
+      return { ...e, quantity: h.quantity, gross, net: e.type === "JCP" ? gross * (1 - JCP_WITHHOLDING) : gross };
+    })
+    .filter((e) => e.quantity > 0)
+    .sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
+  const byType = (t) => events.filter((e) => e.type === t).reduce((acc, e) => acc + e.net, 0);
+  const income = events.filter((e) => e.type !== "AMORTIZACAO");
+  return {
+    ...base, status: "ok", events, certain, partial, from, stale: b3.stale === true, fetchedAt: b3.fetchedAt || null,
+    dividends: byType("DIVIDENDO"), jcp: byType("JCP"), rendimentos: byType("RENDIMENTO"),
+    amortizacao: byType("AMORTIZACAO"),
+    net: income.reduce((acc, e) => acc + e.net, 0),
+    gross: income.reduce((acc, e) => acc + e.gross, 0)
+  };
+}
+
+function fmtIsoFull(key) {
+  const [y, m, d] = String(key || "").split("-");
+  return d ? `${d}/${m}/${y}` : "-";
+}
+
+function tipReceivedHtml(d) {
+  const lines = d.events.slice(0, 12).map((e) => tipDividendLine({ ...e, paid: true }, true)).join("");
+  const more = d.events.length > 12 ? `<p class="tip-p">+ ${d.events.length - 12} pagamento(s) anteriores no total.</p>` : "";
+  const warn = [
+    ...(d.partial ? [`Parcial: o ativo entrou no app em ${fmtIsoFull(d.since)}, mas a B3 informa so os ultimos 12 meses (desde ${fmtIsoFull(d.from)}).`] : []),
+    ...(d.certain ? [] : ["Quantidade estimada em algum pagamento: confira no extrato."]),
+    ...(d.amortizacao > 0 ? [`Amortizacao (devolucao de capital, fora do total): ${fmtCurrency(d.amortizacao)}`] : []),
+    ...(d.stale ? ["A B3 nao respondeu na ultima consulta: mostrando o resultado anterior."] : [])
+  ];
+  return `
+    <div class="tip-h"><strong>Recebido desde ${fmtIsoFull(d.from)}${d.partial ? " (parcial)" : ""}</strong><span>${escapeHtml(d.ticker)}</span></div>
+    <div class="tip-divs">${lines}</div>${more}
+    <p class="tip-p">Total: <strong>${fmtCurrency(d.net)}</strong> liquido (${fmtCurrency(d.gross)} bruto)</p>
+    ${tipList("Atencao", warn, "warn")}
+    <p class="tip-foot">B3 (empresas listadas). Desde a ${d.sinceKind === "cadastro" ? "data de cadastro do ativo no app" : "primeira compra registrada"}; cotas com direito pelas operacoes registradas ate cada data com. JCP com 15% de IR retido.</p>`;
+}
+
+// Secao: quanto cada ativo da carteira ja pagou desde que entrou no app.
+function renderReceivedDividends(rows) {
+  const list = rows.map((r) => ({ row: r, d: receivedDividendsFor(r.asset) })).filter((x) => x.d);
+  if (!list.length) return "";
+  const ok = list.filter((x) => x.d.status === "ok" && x.d.events.length);
+  const loading = list.some((x) => x.d.status === "carregando");
+  const sum = (k) => ok.reduce((acc, x) => acc + x.d[k], 0);
+  const invested = ok.reduce((acc, x) => acc + toNumber(x.row.investedValue, 0), 0);
+  const pct = (v, base) => (base > 0 ? `${(v / base * 100).toFixed(2).replace(".", ",")}%` : "-");
+  const approx = (x) => (x.d.certain ? "" : "~");
+  const body = ok
+    .sort((a, b) => b.d.net - a.d.net)
+    .map((x) => `
+      <tr>
+        <td data-label="Ativo"><span class="mono" ${tipAttr("received", x.d.ticker, x.d).trim()}>${escapeHtml(x.d.ticker)}</span></td>
+        <td data-label="Desde">${fmtIsoFull(x.d.from)}${x.d.partial ? ' <span class="score-partial">parcial</span>' : ""}</td>
+        <td class="num" data-label="Dividendos">${x.d.dividends > 0 ? fmtCurrency(x.d.dividends) : "-"}</td>
+        <td class="num" data-label="JCP (liq.)">${x.d.jcp > 0 ? fmtCurrency(x.d.jcp) : "-"}</td>
+        <td class="num" data-label="Rendimentos">${x.d.rendimentos > 0 ? fmtCurrency(x.d.rendimentos) : "-"}</td>
+        <td class="num" data-label="Total liquido"><strong>${approx(x)}${fmtCurrency(x.d.net)}</strong></td>
+        <td class="num" data-label="% do investido">${pct(x.d.net, toNumber(x.row.investedValue, 0))}</td>
+        <td class="num" data-label="Pagamentos">${x.d.events.length}</td>
+      </tr>`).join("");
+  const none = list.filter((x) => x.d.status === "ok" && !x.d.events.length).map((x) => x.d.ticker);
+  const noB3 = list.filter((x) => x.d.status === "sem-b3").map((x) => x.d.ticker);
+  const noDate = list.filter((x) => x.d.status === "sem-data").map((x) => x.d.ticker);
+  const partial = ok.filter((x) => x.d.partial).map((x) => x.d.ticker);
+  const notes = [
+    partial.length ? `Parcial (no app ha mais de 12 meses; a B3 informa so os ultimos 12): ${partial.join(", ")}.` : "",
+    none.length ? `Sem pagamento desde a entrada: ${none.join(", ")}.` : "",
+    noB3.length ? `Sem dado da B3: ${noB3.join(", ")}.` : "",
+    noDate.length ? `Sem data de entrada no app: ${noDate.join(", ")}.` : "",
+    loading ? "Carregando dados da B3..." : ""
+  ].filter(Boolean).join(" ");
+  return `
+    <section class="surface received-dividends">
+      <div class="section-head">
+        <h2 class="panel-title">Proventos recebidos <span class="muted-text">desde a entrada de cada ativo no app</span></h2>
+        <div class="received-total"><span>Total liquido</span><strong>${ok.some((x) => !x.d.certain || x.d.partial) ? "~" : ""}${fmtCurrency(sum("net"))}</strong><em>${pct(sum("net"), invested)} do investido</em></div>
+      </div>
+      ${ok.length ? `<div class="table-wrap"><table class="received-table cards-on-mobile">
+        <thead><tr><th>Ativo</th><th>Desde</th><th class="num">Dividendos</th><th class="num">JCP (liq.)</th><th class="num">Rendimentos</th><th class="num">Total liquido</th><th class="num">% do investido</th><th class="num">Pagamentos</th></tr></thead>
+        <tbody>${body}</tbody>
+        <tfoot><tr><td>Total</td><td></td><td class="num">${fmtCurrency(sum("dividends"))}</td><td class="num">${fmtCurrency(sum("jcp"))}</td><td class="num">${fmtCurrency(sum("rendimentos"))}</td><td class="num"><strong>${fmtCurrency(sum("net"))}</strong></td><td class="num">${pct(sum("net"), invested)}</td><td class="num">${ok.reduce((acc, x) => acc + x.d.events.length, 0)}</td></tr></tfoot>
+      </table></div>` : ""}
+      <p class="muted-text small">Pagamentos ja feitos segundo a B3, com data com a partir da entrada do ativo no app e cotas com direito pelas operacoes registradas. JCP liquido de 15% de IR. Ativos vendidos por inteiro nao entram. Confira no informe de rendimentos.${notes ? ` ${escapeHtml(notes)}` : ""}</p>
+    </section>`;
+}
+
 function dividendTagHtml(d) {
   if (!d) return "";
   const tip = tipAttr("dividend", d.ticker, d);
@@ -3838,6 +3954,7 @@ function renderPortfolioPanel(rows) {
         </table>
       </div>
     </section>
+    ${rows.length ? renderReceivedDividends(rows) : ""}
     ${rows.length ? `<div class="below-grid">${renderRadar(rows)}${renderChanges(rows)}</div>` : ""}
   `;
 

@@ -2218,3 +2218,12 @@ button[data-tip] { cursor: pointer; }
 
 .div-tag.div-next{color:#9ecbff;background:rgba(88,166,255,.10);border-color:rgba(88,166,255,.35)}
 .tip-sub{margin:8px 0 2px;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted, #9aa3ad)}
+
+.received-dividends .section-head{align-items:flex-end}
+.received-total{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.received-total span{font-size:.7rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted, #9aa3ad)}
+.received-total strong{font-size:1.35rem;color:#7dd3a8}
+.received-total em{font-style:normal;font-size:.75rem;color:var(--muted, #9aa3ad)}
+.received-table{min-width:0;width:100%}
+.received-table tfoot td{font-weight:700;border-top:1px solid rgba(255,255,255,.12)}
+.received-table .score-partial{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;border:1px dashed rgba(227,179,65,.6);color:#e3b341;font-size:.68em;font-weight:600;letter-spacing:.02em;text-transform:uppercase;vertical-align:middle}
