@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261212-3";
+const APP_VERSION = "20261230-1";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1851,6 +1851,17 @@ function tipDecisionHtml(r) {
     ${tipList("Dados", missing, "warn")}`;
 }
 
+function tipDividendHtml(d) {
+  const lines = d.events.map((e) => `<div class="tip-div"><span>Data ex ${fmtIsoDay(e.exDate)}</span><span>${fmtPerShare(e.amount)}/cota</span><strong>${e.quantity > 0 ? `${fmtNumber(e.quantity, 0)} x = ${fmtCurrency(e.total)}` : "sem cotas na data"}</strong></div>`).join("");
+  const warn = d.certain ? [] : ["Quantidade estimada: o ativo foi cadastrado depois da data ex ou ha operacao sem data. Confira no extrato."];
+  return `
+    <div class="tip-h"><strong>Proventos em ${escapeHtml(d.monthLabel)}</strong><span>${escapeHtml(d.ticker)}</span></div>
+    <div class="tip-divs">${lines}</div>
+    ${d.total > 0 ? `<p class="tip-p">Total estimado: <strong>${fmtCurrency(d.total)}</strong> (bruto)</p>` : ""}
+    ${tipList("Atencao", warn, "warn")}
+    <p class="tip-foot">Yahoo Finance: data ex e valor bruto por cota. A fonte nao informa a data de pagamento nem separa dividendo de JCP (JCP tem 15% de IR retido). Confirme no extrato da corretora.</p>`;
+}
+
 function tipConsensusHtml(a) {
   const cov = analystCoverage(a);
   const c = analystConsensusOf(a);
@@ -1887,6 +1898,7 @@ function tipHtmlFor(key) {
   if (kind === "score") return tipScoreHtml(data);
   if (kind === "decision") return tipDecisionHtml(data);
   if (kind === "consensus") return tipConsensusHtml(data);
+  if (kind === "dividend") return tipDividendHtml(data);
   return "";
 }
 
@@ -2413,7 +2425,7 @@ function historicalCacheFresh(cache, nowMs = Date.now()) {
 function markHistoricalFailure(cleanTicker) {
   const prev = state.historicalCache.get(cleanTicker);
   const retryMs = Math.min(30 * 60000, Math.max(60000, (prev?.retryMs || 30000) * 2));
-  state.historicalCache.set(cleanTicker, { data: prev?.data || [], splits: prev?.splits || [], fetchedAt: prev?.fetchedAt || 0, failedAt: Date.now(), retryMs });
+  state.historicalCache.set(cleanTicker, { data: prev?.data || [], splits: prev?.splits || [], dividends: prev?.dividends || [], fetchedAt: prev?.fetchedAt || 0, failedAt: Date.now(), retryMs });
   return prev?.data || [];
 }
 
@@ -2428,8 +2440,9 @@ async function fetchHistoricalData(ticker) {
     const backend = await fetchApiJson(`/api/market/history/${encodeURIComponent(cleanTicker)}?range=6mo&interval=1d`);
     const prices = Array.isArray(backend?.prices) ? backend.prices : [];
     const splits = Array.isArray(backend?.splits) ? backend.splits : [];
+    const dividends = Array.isArray(backend?.dividends) ? backend.dividends : [];
     if (!prices.length) throw new Error("historico vazio");
-    state.historicalCache.set(cleanTicker, { data: prices, splits, fetchedAt: Date.now() });
+    state.historicalCache.set(cleanTicker, { data: prices, splits, dividends, fetchedAt: Date.now() });
     return prices;
   } catch {
     // fallback below
@@ -2437,7 +2450,7 @@ async function fetchHistoricalData(ticker) {
 
   try {
     const yahooSymbol = toYahooTicker(cleanTicker);
-    const chart = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=6mo&interval=1d&events=split`);
+    const chart = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=6mo&interval=1d&events=div,split`);
     const result = chart?.chart?.result?.[0];
     const ts = Array.isArray(result?.timestamp) ? result.timestamp : [];
     const quotes = result?.indicators?.quote?.[0] || {};
@@ -2458,9 +2471,13 @@ async function fetchHistoricalData(ticker) {
     const splits = rawSplits
       .map((e) => ({ date: new Date(toNumber(e?.date, 0) * 1000).toISOString(), numerator: toNumber(e?.numerator, NaN), denominator: toNumber(e?.denominator, NaN) }))
       .filter((e) => e.numerator > 0 && e.denominator > 0);
+    const rawDividends = result?.events?.dividends && typeof result.events.dividends === "object" ? Object.values(result.events.dividends) : [];
+    const dividends = rawDividends
+      .map((e) => ({ date: new Date(toNumber(e?.date, 0) * 1000).toISOString(), amount: toNumber(e?.amount, NaN) }))
+      .filter((e) => e.amount > 0);
 
     if (!prices.length) throw new Error("historico vazio");
-    state.historicalCache.set(cleanTicker, { data: prices, splits, fetchedAt: Date.now() });
+    state.historicalCache.set(cleanTicker, { data: prices, splits, dividends, fetchedAt: Date.now() });
     return prices;
   } catch {
     return markHistoricalFailure(cleanTicker);
@@ -3513,6 +3530,56 @@ function trailingPendingTag(result) {
     : "";
 }
 
+const MONTH_NAMES = ["janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"];
+
+function fmtIsoDay(key) {
+  const [y, m, d] = String(key || "").split("-");
+  return d ? `${d}/${m}` : "-";
+}
+
+function fmtPerShare(value) {
+  return Number.isFinite(value) ? `R$ ${value.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : "-";
+}
+
+// Proventos com data ex no mes corrente (horario de Brasilia), do historico ja buscado.
+function monthDividendsFor(asset, nowMs = Date.now()) {
+  const M = window.MarketData;
+  if (!M?.dividendsInMonth || !asset) return null;
+  const ticker = normalizeTicker(asset.ticker);
+  const cache = state.historicalCache.get(ticker);
+  const items = M.dividendsInMonth(cache?.dividends, nowMs);
+  if (!items.length) return null;
+  const sales = state.salesHistory.filter((s) => normalizeTicker(s.ticker) === ticker);
+  let certain = true;
+  const events = items.map((e) => {
+    const held = M.heldQuantityOn(e.exDate, { quantity: asset.quantity, purchases: asset.purchases, sales, createdAt: asset.createdAt });
+    if (!held.certain) certain = false;
+    return { ...e, quantity: held.quantity, total: held.quantity * e.amount };
+  });
+  const month = Number(items[0].exDate.slice(5, 7)) - 1;
+  return {
+    ticker,
+    monthLabel: MONTH_NAMES[month] || "",
+    events,
+    perShare: events.reduce((acc, e) => acc + e.amount, 0),
+    total: events.reduce((acc, e) => acc + e.total, 0),
+    certain
+  };
+}
+
+function dividendTagHtml(d) {
+  if (!d) return "";
+  return `<span class="div-tag${d.certain ? "" : " is-uncertain"}"${tipAttr("dividend", d.ticker, d)}>Proventos ${escapeHtml(d.monthLabel.slice(0, 3))}: ${fmtPerShare(d.perShare)}/cota${d.total > 0 ? ` · ${d.certain ? "" : "~"}${fmtCurrency(d.total)}` : ""}</span>`;
+}
+
+function dividendsSummaryHtml(rows) {
+  const list = rows.map((r) => monthDividendsFor(r.asset)).filter(Boolean);
+  if (!list.length) return "";
+  const total = list.reduce((acc, d) => acc + d.total, 0);
+  const uncertain = list.some((d) => !d.certain);
+  return `<p class="legend div-summary"><span class="div-tag">Proventos de ${escapeHtml(list[0].monthLabel)}</span> ${uncertain ? "~" : ""}${fmtCurrency(total)} bruto em ${list.length} ativo(s), pela data ex <span class="legend-sep">·</span> valores do Yahoo Finance; pagamento e IR conforme a empresa (confira no extrato)</p>`;
+}
+
 function portfolioRowHtml(row) {
   const ticker = normalizeTicker(row.asset.ticker);
   const tone = (DECISION_META[row.decision.decision] || DECISION_META.MANTER).cls;
@@ -3526,7 +3593,7 @@ function portfolioRowHtml(row) {
   const name = row.asset.name || row.quote?.name || "";
   return `
     <tr class="portfolio-row tone-${tone}">
-      <td class="cell-asset" data-label="Ativo"><div class="asset-line"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button><span class="trade-btns"><button type="button" class="trade-btn" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar uma compra que voce fez" aria-label="Registrar compra de ${escapeHtml(ticker)}">+</button><button type="button" class="trade-btn" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar uma venda que voce fez" aria-label="Registrar venda de ${escapeHtml(ticker)}">&minus;</button></span></div>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}</td>
+      <td class="cell-asset" data-label="Ativo"><div class="asset-line"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button><span class="trade-btns"><button type="button" class="trade-btn" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar uma compra que voce fez" aria-label="Registrar compra de ${escapeHtml(ticker)}">+</button><button type="button" class="trade-btn" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar uma venda que voce fez" aria-label="Registrar venda de ${escapeHtml(ticker)}">&minus;</button></span></div>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}${dividendTagHtml(monthDividendsFor(row.asset))}</td>
       <td class="num" data-label="Quantidade">${fmtNumber(toNumber(row.asset.quantity), 0)}</td>
       <td class="num" data-label="Preco medio">${fmtCurrency(toNumber(row.asset.avgPrice))}</td>
       <td class="num ${inBuyZone ? "positive" : ""}" data-label="Cotacao" title="${escapeHtml(priceTitle)}${inBuyZone ? ` · na sua faixa para comprar mais (${fmtCurrency(buyMore)})` : ""}">${Number.isFinite(row.currentPrice) ? fmtCurrency(row.currentPrice) : "-"}${quoteTag}</td>
@@ -3617,6 +3684,7 @@ function renderPortfolioPanel(rows) {
         </div>
       </div>
       <p class="legend"><span class="rec rec-neu">Analistas</span> opiniao do mercado (consenso) <span class="legend-sep">·</span> <span class="badge hold">Sugestao do app</span> leitura do app com as suas regras (stop, peso na carteira, criterios)</p>
+      ${dividendsSummaryHtml(rows)}
       ${portfolioFormHtml()}
       <div class="table-wrap">
         <table class="portfolio-table cards-on-mobile">

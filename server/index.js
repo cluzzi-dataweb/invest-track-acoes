@@ -175,7 +175,7 @@ async function getHistoricalDataByTicker(ticker, range = '6mo', interval = '1d')
   const safeRange = clampRange(range)
   const safeInterval = clampInterval(interval)
   const symbol = toYahooSymbol(ticker)
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}&events=split`
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${encodeURIComponent(safeRange)}&interval=${encodeURIComponent(safeInterval)}&events=div,split`
 
   const payload = await fetchJsonWithTimeout(url)
   const value = parseChartHistory(payload?.chart?.result?.[0])
@@ -715,7 +715,8 @@ app.get('/api/market/history/:ticker', async (req, res) => {
     const history = await getHistoricalDataByTicker(ticker, range, interval)
     const prices = Array.isArray(history) ? history : history.points
     const splits = Array.isArray(history) ? [] : history.splits
-    return res.json({ ticker, range: clampRange(range), interval: clampInterval(interval), prices, splits })
+    const dividends = Array.isArray(history) ? [] : (history.dividends || [])
+    return res.json({ ticker, range: clampRange(range), interval: clampInterval(interval), prices, splits, dividends })
   } catch (error) {
     return res.status(502).json({ error: error.message })
   }

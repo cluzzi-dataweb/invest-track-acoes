@@ -2200,3 +2200,11 @@ button[data-tip] { cursor: pointer; }
 .score-chip.is-partial{border-style:dashed}
 .score-chip .score-partial{font-style:normal;font-size:.68em;font-weight:600;letter-spacing:.02em;margin-left:5px;padding:0 4px;border-radius:4px;background:rgba(255,255,255,.08);color:var(--muted, #9aa3ad);text-transform:uppercase}
 .tip-partial{font-weight:600;color:#e3b341;margin-right:4px}
+
+.div-tag{display:inline-block;margin-top:4px;padding:1px 7px;border-radius:999px;font-size:.72rem;font-weight:600;color:#7dd3a8;background:rgba(46,160,103,.10);border:1px solid rgba(46,160,103,.35);white-space:nowrap}
+.div-tag.is-uncertain{border-style:dashed}
+.cell-asset .div-tag{display:table;margin-top:5px;white-space:normal;max-width:12.5rem;line-height:1.35;border-radius:8px}
+.div-summary{margin-top:-4px}
+.tip-divs{display:grid;gap:4px;margin:6px 0}
+.tip-div{display:grid;grid-template-columns:1fr auto auto;gap:10px;font-size:.78rem}
+.tip-div strong{text-align:right}

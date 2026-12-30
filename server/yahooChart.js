@@ -18,11 +18,13 @@ function toIso(unix) {
   return n !== null && n > 0 ? new Date(n * 1000).toISOString() : null
 }
 
-// Historico diario: { points: [{date, close, high, volume}], splits: [{date, numerator, denominator}] }.
+// Historico diario: { points: [{date, close, high, volume}], splits: [{date, numerator, denominator}],
+// dividends: [{date, amount}] }. Proventos: data EX e valor bruto por acao/cota informados pelo Yahoo
+// (sem data de pagamento e sem separar dividendo, JCP ou rendimento de FII).
 // Os precos do Yahoo ja vem ajustados por desdobramento; a lista de eventos serve
 // para ajustar valores guardados pelo usuario (ex.: maxima do trailing stop).
 export function parseChartHistory(result) {
-  if (!result || typeof result !== 'object') return { points: [], splits: [] }
+  if (!result || typeof result !== 'object') return { points: [], splits: [], dividends: [] }
   const timestamps = Array.isArray(result.timestamp) ? result.timestamp : []
   const quote = result?.indicators?.quote?.[0] ?? {}
   const closes = Array.isArray(quote.close) ? quote.close : []
@@ -46,7 +48,15 @@ export function parseChartHistory(result) {
     .filter((e) => e.date !== null && e.numerator !== null && e.denominator !== null)
     .sort((a, b) => Date.parse(a.date) - Date.parse(b.date))
 
-  return { points, splits }
+  const rawDividends = result?.events?.dividends && typeof result.events.dividends === 'object'
+    ? Object.values(result.events.dividends)
+    : []
+  const dividends = rawDividends
+    .map((e) => ({ date: toIso(e?.date), amount: positive(e?.amount) }))
+    .filter((e) => e.date !== null && e.amount !== null)
+    .sort((a, b) => Date.parse(a.date) - Date.parse(b.date))
+
+  return { points, splits, dividends }
 }
 
 // Cotacao a partir do grafico intradiario, sempre com o horario do proprio dado:
