@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261230-1";
+const APP_VERSION = "20261230-2";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -1862,6 +1862,16 @@ function tipDividendHtml(d) {
     <p class="tip-foot">Yahoo Finance: data ex e valor bruto por cota. A fonte nao informa a data de pagamento nem separa dividendo de JCP (JCP tem 15% de IR retido). Confirme no extrato da corretora.</p>`;
 }
 
+function tipTrendHtml(a) {
+  const tr = window.Consensus?.consensusTrend ? window.Consensus.consensusTrend(a?.trendHistory) : null;
+  if (!tr) return "";
+  const dist = (t) => [["strongBuy", "compra forte"], ["buy", "compra"], ["hold", "manter"], ["sell", "venda"], ["strongSell", "venda forte"]]
+    .filter(([k]) => toNumber(t[k], 0) > 0).map(([k, l]) => `${toNumber(t[k], 0)} ${l}`).join(", ");
+  const word = tr.direction === "up" ? "melhorando" : tr.direction === "down" ? "piorando" : "estavel";
+  const cls = tr.direction === "up" ? "pos" : tr.direction === "down" ? "neg" : "";
+  return `<div class="tip-sec ${cls}"><b>Ultimos ${tr.months} meses: ${word}</b><ul><li>Ha ${tr.months} meses: ${escapeHtml(dist(tr.from))}</li><li>Hoje: ${escapeHtml(dist(tr.to))}</li></ul></div>`;
+}
+
 function tipConsensusHtml(a) {
   const cov = analystCoverage(a);
   const c = analystConsensusOf(a);
@@ -1887,6 +1897,7 @@ function tipConsensusHtml(a) {
     <div class="tip-h"><strong>Consenso: ${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</strong><span>${n} analista(s) · ${tk}</span></div>
     ${stack}
     ${Number.isFinite(tm) ? `<p class="tip-p">Preco-alvo medio ${fmtCurrency(tm)}${Number.isFinite(lo) && Number.isFinite(hi) ? ` (de ${fmtCurrency(lo)} a ${fmtCurrency(hi)})` : ""}</p>` : ""}
+    ${tipTrendHtml(a)}
     ${cov === "stale" ? '<p class="tip-p tip-warn">Desatualizado: a ultima consulta falhou; mostrando o valor anterior.</p>' : ""}
     <p class="tip-foot">${escapeHtml(a.fetchedAt ? `Yahoo Finance, ${analystFetchedText(a)} (data da consulta, nao da publicacao)` : "Yahoo Finance")}</p>`;
 }
@@ -1990,7 +2001,9 @@ function consensusBadge(analyst, { withCount = true } = {}) {
     return `<span class="rec rec-na"${tip}>${escapeHtml(st.text)}</span>`;
   }
   const n = Math.round(toNumber(analyst.analystsCount, 0) || toNumber(c.components?.distTotal, 0));
-  return `<span class="rec rec-${CONSENSUS_TONE[c.label] || "neu"}${cov === "stale" ? " rec-stale" : ""}"${tip}>${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</span>${withCount && n ? `<span class="rec-n">${n} anal.</span>` : ""}${cov === "stale" ? '<span class="rec-flag" title="A ultima consulta falhou; mostrando o valor anterior">desatualizado</span>' : ""}`;
+  const tr = window.Consensus?.consensusTrend ? window.Consensus.consensusTrend(analyst.trendHistory) : null;
+  const arrow = tr && tr.direction !== "flat" ? `<span class="rec-trend ${tr.direction}"${tip} aria-label="Consenso ${tr.direction === "up" ? "melhorando" : "piorando"} em ${tr.months} meses">${tr.direction === "up" ? "&uarr;" : "&darr;"}</span>` : "";
+  return `<span class="rec rec-${CONSENSUS_TONE[c.label] || "neu"}${cov === "stale" ? " rec-stale" : ""}"${tip}>${escapeHtml(CONSENSUS_TEXT[c.label] || c.label)}</span>${withCount && n ? `<span class="rec-n">${n} anal.</span>` : ""}${arrow}${cov === "stale" ? '<span class="rec-flag" title="A ultima consulta falhou; mostrando o valor anterior">desatualizado</span>' : ""}`;
 }
 
 // Potencial ate o preco-alvo medio (so com alvo e preco validos).
@@ -3567,6 +3580,14 @@ function monthDividendsFor(asset, nowMs = Date.now()) {
   };
 }
 
+function nextExDateHtml(analyst) {
+  // Data sem horario na fonte (meia-noite UTC): usar o dia como veio, sem converter fuso.
+  const key = /^\d{4}-\d{2}-\d{2}/.test(String(analyst?.exDividendDate || "")) ? analyst.exDividendDate.slice(0, 10) : "";
+  if (!key || !window.B3Calendar?.brtDateKey) return "";
+  if (key <= window.B3Calendar.brtDateKey(Date.now())) return "";
+  return `<span class="next-ex" title="Proxima data ex informada pelo Yahoo Finance (valor ainda nao divulgado pela fonte). Comprando ate a vespera, a cota tem direito.">Proxima data ex ${fmtIsoDay(key)}/${key.slice(2, 4)}</span>`;
+}
+
 function dividendTagHtml(d) {
   if (!d) return "";
   return `<span class="div-tag${d.certain ? "" : " is-uncertain"}"${tipAttr("dividend", d.ticker, d)}>Proventos ${escapeHtml(d.monthLabel.slice(0, 3))}: ${fmtPerShare(d.perShare)}/cota${d.total > 0 ? ` · ${d.certain ? "" : "~"}${fmtCurrency(d.total)}` : ""}</span>`;
@@ -3593,7 +3614,7 @@ function portfolioRowHtml(row) {
   const name = row.asset.name || row.quote?.name || "";
   return `
     <tr class="portfolio-row tone-${tone}">
-      <td class="cell-asset" data-label="Ativo"><div class="asset-line"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button><span class="trade-btns"><button type="button" class="trade-btn" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar uma compra que voce fez" aria-label="Registrar compra de ${escapeHtml(ticker)}">+</button><button type="button" class="trade-btn" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar uma venda que voce fez" aria-label="Registrar venda de ${escapeHtml(ticker)}">&minus;</button></span></div>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}${dividendTagHtml(monthDividendsFor(row.asset))}</td>
+      <td class="cell-asset" data-label="Ativo"><div class="asset-line"><button type="button" class="link-btn mono" data-analyze="${escapeHtml(ticker)}" title="Ver detalhes">${escapeHtml(ticker)}</button><span class="trade-btns"><button type="button" class="trade-btn" data-action="buy-more-asset" data-id="${row.asset.id}" title="Registrar uma compra que voce fez" aria-label="Registrar compra de ${escapeHtml(ticker)}">+</button><button type="button" class="trade-btn" data-action="sell-asset" data-id="${row.asset.id}" title="Registrar uma venda que voce fez" aria-label="Registrar venda de ${escapeHtml(ticker)}">&minus;</button></span></div>${name && name !== ticker ? `<span class="asset-name">${escapeHtml(name)}</span>` : ""}${dividendTagHtml(monthDividendsFor(row.asset))}${nextExDateHtml(row.analyst)}</td>
       <td class="num" data-label="Quantidade">${fmtNumber(toNumber(row.asset.quantity), 0)}</td>
       <td class="num" data-label="Preco medio">${fmtCurrency(toNumber(row.asset.avgPrice))}</td>
       <td class="num ${inBuyZone ? "positive" : ""}" data-label="Cotacao" title="${escapeHtml(priceTitle)}${inBuyZone ? ` · na sua faixa para comprar mais (${fmtCurrency(buyMore)})` : ""}">${Number.isFinite(row.currentPrice) ? fmtCurrency(row.currentPrice) : "-"}${quoteTag}</td>

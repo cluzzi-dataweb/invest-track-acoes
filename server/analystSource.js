@@ -40,6 +40,14 @@ function mapSummaryToConsensus(ticker, summary) {
   const targetLow = num(financialData.targetLowPrice, NaN)
   const targetHigh = num(financialData.targetHighPrice, NaN)
   const analystsCount = num(financialData.numberOfAnalystOpinions, 0)
+  // Historico mensal do proprio recommendationTrend (0m, -1m, -2m, -3m): so periodos com votos.
+  const trendHistory = (Array.isArray(summary?.recommendationTrend?.trend) ? summary.recommendationTrend.trend : [])
+    .map((t) => ({ period: String(t?.period ?? ''), strongBuy: num(t?.strongBuy, 0), buy: num(t?.buy, 0), hold: num(t?.hold, 0), sell: num(t?.sell, 0), strongSell: num(t?.strongSell, 0) }))
+    .filter((t) => /^-?\d+m$/.test(t.period) && t.strongBuy + t.buy + t.hold + t.sell + t.strongSell > 0)
+  // Data ex informada pela fonte (pode ser a ultima ou a proxima; quem exibe filtra as futuras).
+  const exRaw = summary?.calendarEvents?.exDividendDate
+  const exMs = exRaw instanceof Date ? exRaw.getTime() : Date.parse(exRaw)
+  const exDividendDate = Number.isFinite(exMs) ? new Date(exMs).toISOString() : null
   const available =
     Number.isFinite(targetMean) || Number.isFinite(targetLow) || Number.isFinite(targetHigh) ||
     distribution.strongBuy + distribution.buy + distribution.hold + distribution.sell + distribution.strongSell > 0
@@ -51,6 +59,8 @@ function mapSummaryToConsensus(ticker, summary) {
     // keep legacy fields for backward compatibility with existing callers
     targetMin: targetLow, targetMax: targetHigh,
     analystsCount,
+    trendHistory,
+    exDividendDate,
     recommendationRaw: String(financialData.recommendationKey ?? ''),
     available,
     fetchedAt: null, // stamped by caller layer (Date.now not used in pure map)
@@ -72,7 +82,7 @@ export function createAnalystSource(options = {}) {
     for (let attempt = 0; attempt < retries; attempt += 1) {
       try {
         const summary = await yahooFinance.quoteSummary(symbol, {
-          modules: ['financialData', 'recommendationTrend'],
+          modules: ['financialData', 'recommendationTrend', 'calendarEvents'],
         })
         const data = mapSummaryToConsensus(ticker, summary)
         data.fetchedAt = new Date().toISOString()

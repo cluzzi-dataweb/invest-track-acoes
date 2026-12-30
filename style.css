@@ -2208,3 +2208,8 @@ button[data-tip] { cursor: pointer; }
 .tip-divs{display:grid;gap:4px;margin:6px 0}
 .tip-div{display:grid;grid-template-columns:1fr auto auto;gap:10px;font-size:.78rem}
 .tip-div strong{text-align:right}
+
+.rec-trend{display:inline-block;margin-left:4px;font-weight:700;font-size:.85rem;line-height:1}
+.rec-trend.up{color:#3fb97a}
+.rec-trend.down{color:#e5534b}
+.next-ex{display:block;margin-top:4px;font-size:.7rem;color:var(--muted, #9aa3ad)}

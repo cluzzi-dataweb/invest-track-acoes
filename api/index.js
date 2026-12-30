@@ -616,6 +616,8 @@ async function getAnalystConsensusByTicker(ticker) {
     targetMin: consensus.targetMin,
     targetMax: consensus.targetMax,
     distribution: consensus.distribution,
+    trendHistory: Array.isArray(consensus.trendHistory) ? consensus.trendHistory : [],
+    exDividendDate: consensus.exDividendDate || null,
     recommendation,
     recommendationRaw: consensus.recommendationRaw,
     analystsCount: consensus.analystsCount,
