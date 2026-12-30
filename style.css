@@ -2206,10 +2206,15 @@ button[data-tip] { cursor: pointer; }
 .cell-asset .div-tag{display:table;margin-top:5px;white-space:normal;max-width:12.5rem;line-height:1.35;border-radius:8px}
 .div-summary{margin-top:-4px}
 .tip-divs{display:grid;gap:4px;margin:6px 0}
-.tip-div{display:grid;grid-template-columns:1fr auto auto;gap:10px;font-size:.78rem}
+.tip-div{display:grid;grid-template-columns:auto 1fr;column-gap:10px;row-gap:1px;font-size:.78rem;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)}
+.tip-div > span:first-child{grid-column:1 / -1;color:var(--muted, #9aa3ad)}
+.tip-div:last-child{border-bottom:0}
 .tip-div strong{text-align:right}
 
 .rec-trend{display:inline-block;margin-left:4px;font-weight:700;font-size:.85rem;line-height:1}
 .rec-trend.up{color:#3fb97a}
 .rec-trend.down{color:#e5534b}
 .next-ex{display:block;margin-top:4px;font-size:.7rem;color:var(--muted, #9aa3ad)}
+
+.div-tag.div-next{color:#9ecbff;background:rgba(88,166,255,.10);border-color:rgba(88,166,255,.35)}
+.tip-sub{margin:8px 0 2px;font-size:.7rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted, #9aa3ad)}

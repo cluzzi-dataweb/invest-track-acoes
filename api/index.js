@@ -6,6 +6,7 @@ import { analystFromApi, quoteFromApi } from '../lib/evaluation.js'
 import { createVersionedCloudPut, createVersionedLocalWriter, createVersionedSupabaseWriter } from '../server/cloudVersioning.js'
 import { createAnalystSource } from '../server/analystSource.js'
 import { parseChartHistory, parseChartQuote } from '../server/yahooChart.js'
+import { createB3DividendSource } from '../server/b3Dividends.js'
 import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from '../server/decisionHistoryStore.js'
 import { createDecisionRoutes } from '../server/decisionRoutes.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable, resolveTokenSecret } from '../server/authSecret.js'
@@ -600,6 +601,8 @@ async function getHistoricalDataByTicker(ticker, range = '6mo', interval = '1d')
   return value
 }
 
+const b3Dividends = createB3DividendSource()
+
 async function getAnalystConsensusByTicker(ticker) {
   const cleanTicker = normalizeTicker(ticker)
   const cached = getCacheValue(analystCache, cleanTicker)
@@ -1022,6 +1025,21 @@ export default async function handler(req, res) {
       return
     }
 
+    // Proventos pela B3 (pagamento, tipo, valor por cota). 200 sempre; failed = B3 fora do ar.
+    if (pathname.startsWith('/api/market/dividends/')) {
+      const ticker = normalizeTicker(pathname.replace('/api/market/dividends/', ''))
+      if (!ticker) {
+        sendJson(res, 400, { error: 'Ticker invalido.' })
+        return
+      }
+      try {
+        sendJson(res, 200, await b3Dividends.getDividends(ticker))
+      } catch {
+        sendJson(res, 200, { ticker, source: 'B3', available: false, failed: true, items: [], fetchedAt: null })
+      }
+      return
+    }
+
     if (pathname.startsWith('/api/market/analyst/')) {
       const ticker = normalizeTicker(pathname.replace('/api/market/analyst/', ''))
 
@@ -1035,7 +1053,7 @@ export default async function handler(req, res) {
       // 200 sempre: sem cobertura (failed=false) e falha de comunicacao (failed=true)
       // sao estados diferentes que a tela mostra de forma diferente.
       if (!data.available) {
-        sendJson(res, 200, { ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null })
+        sendJson(res, 200, { ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null, exDividendDate: data.exDividendDate ?? null })
         return
       }
 

@@ -44,11 +44,10 @@ test('lote inicial cadastrado depois da data ex ou operacao sem data = quantidad
   assert.equal(heldQuantityOn('2026-12-08', { quantity: 10, purchases: [{ date: '2026-12-20', quantity: 40 }] }).quantity, 0)
 })
 
-test('app: proventos vem do cache do historico, rotulados como bruto/data ex, com dica', () => {
+test('app: reserva do Yahoo vem do cache do historico, rotulada como bruto/data ex', () => {
   const src = readFileSync(new URL('../app.js', import.meta.url), 'utf8')
   assert.match(src, /historicalCache\.set\(cleanTicker, \{ data: prices, splits, dividends/)
-  assert.match(src, /function tipDividendHtml[\s\S]*?nao informa a data de pagamento[\s\S]*?JCP/)
-  assert.doesNotMatch(src, /\/api\/market\/dividends/, 'nenhuma rota ou requisicao nova')
+  assert.match(src, /function tipDividendHtml[\s\S]*?Sem dado da B3 para este ativo: Yahoo Finance, pela data ex/)
   for (const f of ['../server/index.js', '../api/index.js']) {
     assert.match(readFileSync(new URL(f, import.meta.url), 'utf8'), /events=div,split/)
   }

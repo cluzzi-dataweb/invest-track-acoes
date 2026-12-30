@@ -7,6 +7,7 @@ import { loginUser, registerUser, verifyToken } from './auth.js'
 import { AUTH_UNAVAILABLE_MESSAGE, assessTokenSecret, isAuthAvailable } from './authSecret.js'
 import { createAnalystSource } from './analystSource.js'
 import { parseChartHistory, parseChartQuote } from './yahooChart.js'
+import { createB3DividendSource } from './b3Dividends.js'
 import { createDecisionHistoryStore, isDecisionHistoryEnabled, isAuthSecretConfigured } from './decisionHistoryStore.js'
 import { createDecisionRoutes } from './decisionRoutes.js'
 import { createVersionedCloudPut } from './cloudVersioning.js'
@@ -724,6 +725,18 @@ app.get('/api/market/history/:ticker', async (req, res) => {
   }
 })
 
+// Proventos pela B3 (pagamento, tipo, valor por cota). 200 sempre; failed = B3 fora do ar.
+const b3Dividends = createB3DividendSource()
+app.get('/api/market/dividends/:ticker', async (req, res) => {
+  const ticker = normalizeTicker(req.params.ticker)
+  if (!ticker) return res.status(400).json({ error: 'Ticker invalido.' })
+  try {
+    return res.json(await b3Dividends.getDividends(ticker))
+  } catch (error) {
+    return res.json({ ticker, source: 'B3', available: false, failed: true, items: [], fetchedAt: null })
+  }
+})
+
 app.get('/api/market/analyst/:ticker', async (req, res) => {
   const ticker = normalizeTicker(req.params.ticker)
 
@@ -736,7 +749,7 @@ app.get('/api/market/analyst/:ticker', async (req, res) => {
 
     // 200 sempre: sem cobertura (failed=false) x falha de comunicacao (failed=true).
     if (!data.available) {
-      return res.json({ ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null })
+      return res.json({ ticker, available: false, failed: data.failed === true, fetchedAt: data.fetchedAt ?? null, exDividendDate: data.exDividendDate ?? null })
     }
 
     return res.json(data)

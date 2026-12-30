@@ -1,6 +1,6 @@
 // Versao do app: deve bater com index.html (data-app-version, import map e ?v=).
 // test/versioning.test.js garante a consistencia.
-const APP_VERSION = "20261230-2";
+const APP_VERSION = "20261230-3";
 
 const STORAGE_KEYS = {
   portfolio: "b3app_portfolio",
@@ -230,6 +230,8 @@ const state = {
   portfolioDeletions: {},
   quoteCache: new Map(),
   historicalCache: new Map(),
+  // Proventos pela B3 (pagamento, tipo), por ticker da carteira: { data, at }.
+  b3DividendCache: new Map(),
   analystCache: new Map(),
   apiHealth: {
     status: "unknown",
@@ -1851,15 +1853,35 @@ function tipDecisionHtml(r) {
     ${tipList("Dados", missing, "warn")}`;
 }
 
+function tipDividendLine(e, withPayment) {
+  const dates = withPayment
+    ? `com ${fmtIsoDay(e.dataCom)} · ${e.paymentDate ? `${e.paid ? "pago" : "pg"} ${fmtIsoDay(e.paymentDate)}` : "pagamento a definir"}`
+    : `data ex ${fmtIsoDay(e.exDate)}`;
+  const money = e.quantity > 0
+    ? `${fmtNumber(e.quantity, 0)} x = ${fmtCurrency(e.gross)}${e.type === "JCP" ? ` (liq. ${fmtCurrency(e.net)})` : ""}`
+    : "sem cotas na data com";
+  return `<div class="tip-div"><span>${escapeHtml(B3_TYPE_TEXT[e.type] || e.type || "Provento")} · ${dates}</span><span>${fmtPerShare(e.rate ?? e.amount)}/cota</span><strong>${money}</strong></div>`;
+}
+
 function tipDividendHtml(d) {
-  const lines = d.events.map((e) => `<div class="tip-div"><span>Data ex ${fmtIsoDay(e.exDate)}</span><span>${fmtPerShare(e.amount)}/cota</span><strong>${e.quantity > 0 ? `${fmtNumber(e.quantity, 0)} x = ${fmtCurrency(e.total)}` : "sem cotas na data"}</strong></div>`).join("");
-  const warn = d.certain ? [] : ["Quantidade estimada: o ativo foi cadastrado depois da data ex ou ha operacao sem data. Confira no extrato."];
-  return `
+  const warn = d.certain ? [] : ["Quantidade estimada: o ativo foi cadastrado depois da data com ou ha operacao sem data. Confira no extrato."];
+  if (d.source === "yahoo") {
+    return `
     <div class="tip-h"><strong>Proventos em ${escapeHtml(d.monthLabel)}</strong><span>${escapeHtml(d.ticker)}</span></div>
-    <div class="tip-divs">${lines}</div>
-    ${d.total > 0 ? `<p class="tip-p">Total estimado: <strong>${fmtCurrency(d.total)}</strong> (bruto)</p>` : ""}
+    <div class="tip-divs">${d.events.map((e) => tipDividendLine(e, false)).join("")}</div>
+    ${d.monthGross > 0 ? `<p class="tip-p">Total estimado: <strong>${fmtCurrency(d.monthGross)}</strong> (bruto)</p>` : ""}
     ${tipList("Atencao", warn, "warn")}
-    <p class="tip-foot">Yahoo Finance: data ex e valor bruto por cota. A fonte nao informa a data de pagamento nem separa dividendo de JCP (JCP tem 15% de IR retido). Confirme no extrato da corretora.</p>`;
+    <p class="tip-foot">Sem dado da B3 para este ativo: Yahoo Finance, pela data ex e valor bruto por cota (sem data de pagamento nem separacao entre dividendo e JCP). Confirme no extrato da corretora.</p>`;
+  }
+  const up = d.upcoming.length
+    ? `<p class="tip-sub">Anunciados, a receber</p><div class="tip-divs">${d.upcoming.map((e) => tipDividendLine(e, true)).join("")}</div>${d.upcomingNet > 0 ? `<p class="tip-p">A receber: <strong>${fmtCurrency(d.upcomingNet)}</strong> liquido</p>` : ""}`
+    : "";
+  return `
+    <div class="tip-h"><strong>Proventos · ${escapeHtml(d.ticker)}</strong><span>B3</span></div>
+    ${d.inMonth.length ? `<p class="tip-sub">Pagamento em ${escapeHtml(d.monthLabel)}</p><div class="tip-divs">${d.inMonth.map((e) => tipDividendLine(e, true)).join("")}</div><p class="tip-p">No mes: <strong>${fmtCurrency(d.monthNet)}</strong> liquido (${fmtCurrency(d.monthGross)} bruto)</p>` : `<p class="tip-p">Nenhum pagamento em ${escapeHtml(d.monthLabel)}.</p>`}
+    ${up}
+    ${tipList("Atencao", [...warn, ...(d.stale ? ["A B3 nao respondeu na ultima consulta: mostrando o resultado anterior."] : [])], "warn")}
+    <p class="tip-foot">B3 (empresas listadas)${d.fetchedAt ? `, consultado em ${escapeHtml(fmtDate(d.fetchedAt))}` : ""}. Liquido: JCP com 15% de IR retido (pessoa fisica); dividendo e rendimento de FII sem retencao na faixa comum. Cotas com direito pelas suas operacoes registradas ate a data com. Confira no informe de rendimentos.</p>`;
 }
 
 function tipTrendHtml(a) {
@@ -2497,6 +2519,28 @@ async function fetchHistoricalData(ticker) {
   }
 }
 
+// Proventos pela B3 (via API): 6 h com resultado; falha tenta de novo em 30 min e
+// mantem o ultimo resultado bom. Sem dado da B3 o app usa o Yahoo (data ex).
+const B3_DIV_OK_MS = 6 * 3600000;
+const B3_DIV_RETRY_MS = 30 * 60000;
+async function fetchB3Dividends(ticker) {
+  const t = normalizeTicker(ticker);
+  const c = state.b3DividendCache.get(t);
+  if (c && Date.now() - c.at < B3_DIV_OK_MS) return c.data;
+  try {
+    const data = await fetchApiJson(`/api/market/dividends/${encodeURIComponent(t)}`);
+    if (data?.failed && c?.data?.available) {
+      state.b3DividendCache.set(t, { data: { ...c.data, stale: true }, at: Date.now() - B3_DIV_OK_MS + B3_DIV_RETRY_MS });
+      return c.data;
+    }
+    state.b3DividendCache.set(t, { data, at: data?.failed ? Date.now() - B3_DIV_OK_MS + B3_DIV_RETRY_MS : Date.now() });
+    return data;
+  } catch {
+    state.b3DividendCache.set(t, { data: c?.data?.available ? { ...c.data, stale: true } : { available: false, failed: true, items: [] }, at: Date.now() - B3_DIV_OK_MS + B3_DIV_RETRY_MS });
+    return null;
+  }
+}
+
 // Opiniao dos analistas pela API (o navegador nao consulta o Yahoo direto: era
 // bloqueado e so gerava requisicoes inuteis). Falha de comunicacao vira estado
 // "failed" (nova tentativa em 60 s); sem cobertura e consulta ok ficam 4 min.
@@ -2822,7 +2866,8 @@ async function updateAllData() {
       const [quoteResult, historicalResult, analystResult] = await Promise.allSettled([
         fetchStockPrice(ticker),
         fetchHistoricalData(ticker),
-        fetchAnalystData(ticker)
+        fetchAnalystData(ticker),
+        state.portfolio.some((a) => normalizeTicker(a.ticker) === ticker) ? fetchB3Dividends(ticker) : Promise.resolve(null)
       ]);
 
       let quote = quoteResult.status === "fulfilled"
@@ -3554,29 +3599,69 @@ function fmtPerShare(value) {
   return Number.isFinite(value) ? `R$ ${value.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}` : "-";
 }
 
-// Proventos com data ex no mes corrente (horario de Brasilia), do historico ja buscado.
+const B3_TYPE_TEXT = { JCP: "JCP", DIVIDENDO: "Dividendo", RENDIMENTO: "Rendimento", AMORTIZACAO: "Amortizacao" };
+// JCP: 15% de IR retido na fonte (pessoa fisica). Dividendo e rendimento de FII: sem retencao na faixa comum.
+const JCP_WITHHOLDING = 0.15;
+
+function nextDayKey(key) {
+  const d = new Date(`${key}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+// Proventos do ativo no mes corrente (horario de Brasilia).
+// B3: pela DATA DE PAGAMENTO, com tipo e liquido; mais os anunciados ainda a receber.
+// Sem dado da B3: Yahoo, pela data ex (bruto), do historico ja buscado.
 function monthDividendsFor(asset, nowMs = Date.now()) {
   const M = window.MarketData;
-  if (!M?.dividendsInMonth || !asset) return null;
+  const C = window.B3Calendar;
+  if (!M?.heldQuantityOn || !C?.brtDateKey || !asset) return null;
   const ticker = normalizeTicker(asset.ticker);
-  const cache = state.historicalCache.get(ticker);
-  const items = M.dividendsInMonth(cache?.dividends, nowMs);
-  if (!items.length) return null;
+  const today = C.brtDateKey(nowMs);
+  const month = today.slice(0, 7);
+  const monthLabel = MONTH_NAMES[Number(month.slice(5, 7)) - 1] || "";
   const sales = state.salesHistory.filter((s) => normalizeTicker(s.ticker) === ticker);
   let certain = true;
+  // Direito = posse ate o fim da data com (o primeiro dia sem direito e o seguinte).
+  const held = (firstDayWithout) => {
+    const h = M.heldQuantityOn(firstDayWithout, { quantity: asset.quantity, purchases: asset.purchases, sales, createdAt: asset.createdAt });
+    if (!h.certain) certain = false;
+    return h.quantity;
+  };
+
+  const b3 = state.b3DividendCache.get(ticker)?.data;
+  if (b3?.available && Array.isArray(b3.items)) {
+    const withQty = (e) => {
+      const quantity = held(nextDayKey(e.dataCom));
+      const gross = quantity * e.rate;
+      return { ...e, quantity, gross, net: e.type === "JCP" ? gross * (1 - JCP_WITHHOLDING) : gross, paid: Boolean(e.paymentDate && e.paymentDate <= today) };
+    };
+    const monthEnd = `${month}-31`;
+    const recent = new Date(nowMs - 120 * 86400000).toISOString().slice(0, 10);
+    const inMonth = b3.items.filter((e) => e.paymentDate && e.paymentDate.startsWith(month)).map(withQty);
+    const upcoming = b3.items
+      .filter((e) => (e.paymentDate ? e.paymentDate > monthEnd : e.dataCom >= recent))
+      .map(withQty)
+      .sort((a, b) => (a.paymentDate || "9999").localeCompare(b.paymentDate || "9999"));
+    if (!inMonth.length && !upcoming.length) return null;
+    const sum = (list, k) => list.reduce((acc, e) => acc + e[k], 0);
+    return {
+      ticker, source: "b3", monthLabel, inMonth, upcoming, certain,
+      monthGross: sum(inMonth, "gross"), monthNet: sum(inMonth, "net"), upcomingNet: sum(upcoming, "net"),
+      fetchedAt: b3.fetchedAt || null, stale: b3.stale === true
+    };
+  }
+
+  const items = M.dividendsInMonth ? M.dividendsInMonth(state.historicalCache.get(ticker)?.dividends, nowMs) : [];
+  if (!items.length) return null;
   const events = items.map((e) => {
-    const held = M.heldQuantityOn(e.exDate, { quantity: asset.quantity, purchases: asset.purchases, sales, createdAt: asset.createdAt });
-    if (!held.certain) certain = false;
-    return { ...e, quantity: held.quantity, total: held.quantity * e.amount };
+    const quantity = held(e.exDate);
+    return { ...e, quantity, gross: quantity * e.amount };
   });
-  const month = Number(items[0].exDate.slice(5, 7)) - 1;
   return {
-    ticker,
-    monthLabel: MONTH_NAMES[month] || "",
-    events,
+    ticker, source: "yahoo", monthLabel, events, certain,
     perShare: events.reduce((acc, e) => acc + e.amount, 0),
-    total: events.reduce((acc, e) => acc + e.total, 0),
-    certain
+    monthGross: events.reduce((acc, e) => acc + e.gross, 0)
   };
 }
 
@@ -3590,15 +3675,40 @@ function nextExDateHtml(analyst) {
 
 function dividendTagHtml(d) {
   if (!d) return "";
-  return `<span class="div-tag${d.certain ? "" : " is-uncertain"}"${tipAttr("dividend", d.ticker, d)}>Proventos ${escapeHtml(d.monthLabel.slice(0, 3))}: ${fmtPerShare(d.perShare)}/cota${d.total > 0 ? ` · ${d.certain ? "" : "~"}${fmtCurrency(d.total)}` : ""}</span>`;
+  const tip = tipAttr("dividend", d.ticker, d);
+  const mark = d.certain ? "" : "~";
+  const cls = `div-tag${d.certain ? "" : " is-uncertain"}`;
+  const mon = escapeHtml(d.monthLabel.slice(0, 3));
+  if (d.source === "yahoo") {
+    return `<span class="${cls}"${tip}>Proventos ${mon} (data ex): ${fmtPerShare(d.perShare)}/cota${d.monthGross > 0 ? ` · ${mark}${fmtCurrency(d.monthGross)}` : ""}</span>`;
+  }
+  const parts = [];
+  if (d.inMonth.length) {
+    const pending = d.inMonth.filter((e) => !e.paid).map((e) => fmtIsoDay(e.paymentDate));
+    parts.push(`<span class="${cls}"${tip}>Proventos ${mon}: ${mark}${fmtCurrency(d.monthNet)} liq.${pending.length ? ` · a pagar ${pending[0]}` : ""}</span>`);
+  }
+  const next = d.upcoming.find((e) => e.net > 0);
+  if (next) parts.push(`<span class="div-tag div-next${d.certain ? "" : " is-uncertain"}"${tip}>A receber: ${mark}${fmtCurrency(d.upcomingNet)} liq.${next.paymentDate ? ` · ${fmtIsoDay(next.paymentDate)}` : ""}</span>`);
+  return parts.join("");
 }
 
 function dividendsSummaryHtml(rows) {
   const list = rows.map((r) => monthDividendsFor(r.asset)).filter(Boolean);
   if (!list.length) return "";
-  const total = list.reduce((acc, d) => acc + d.total, 0);
-  const uncertain = list.some((d) => !d.certain);
-  return `<p class="legend div-summary"><span class="div-tag">Proventos de ${escapeHtml(list[0].monthLabel)}</span> ${uncertain ? "~" : ""}${fmtCurrency(total)} bruto em ${list.length} ativo(s), pela data ex <span class="legend-sep">·</span> valores do Yahoo Finance; pagamento e IR conforme a empresa (confira no extrato)</p>`;
+  const b3 = list.filter((d) => d.source === "b3");
+  const yahoo = list.filter((d) => d.source === "yahoo");
+  const approx = list.some((d) => !d.certain) ? "~" : "";
+  const label = escapeHtml(list[0].monthLabel);
+  const net = b3.reduce((acc, d) => acc + d.monthNet, 0);
+  const gross = b3.reduce((acc, d) => acc + d.monthGross, 0);
+  const upcoming = b3.reduce((acc, d) => acc + d.upcomingNet, 0);
+  const paying = b3.filter((d) => d.inMonth.length).length;
+  const bits = [];
+  if (paying) bits.push(`${approx}${fmtCurrency(net)} liquido (${fmtCurrency(gross)} bruto) com pagamento em ${label}, ${paying} ativo(s)`);
+  if (upcoming > 0) bits.push(`a receber ja anunciado: ${approx}${fmtCurrency(upcoming)}`);
+  if (yahoo.length) bits.push(`${yahoo.map((d) => escapeHtml(d.ticker)).join(", ")} sem dado da B3: ${fmtCurrency(yahoo.reduce((acc, d) => acc + d.monthGross, 0))} bruto pela data ex (Yahoo)`);
+  if (!bits.length) return "";
+  return `<p class="legend div-summary"><span class="div-tag">Proventos de ${label}</span> ${bits.join(' <span class="legend-sep">·</span> ')} <span class="legend-sep">·</span> fonte B3; confira no extrato</p>`;
 }
 
 function portfolioRowHtml(row) {
